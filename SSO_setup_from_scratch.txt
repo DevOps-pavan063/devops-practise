@@ -1,0 +1,1150 @@
+================================================================================
+ SSO LAB FROM SCRATCH: OpenLDAP + Keycloak + TLS CERTIFICATES (with CSR and SAN)
+================================================================================
+ Domain names : ldap.cipherg.com (OpenLDAP)   idp.cipherg.com (Keycloak)
+ Server IP    : 192.168.122.149 (KVM VM "devops-server01")
+ Base DN      : dc=cipherg,dc=com
+ Keycloak     : 15.0.2 (old, end-of-life, fine for a LAB only)
+ OS           : Ubuntu 22.04 LTS server
+ Status       : Every command in this document was used to build a working lab.
+================================================================================
+
+
+--------------------------------------------------------------------------------
+SECTION 0. HOW TO USE THIS DOCUMENT (read this first)
+--------------------------------------------------------------------------------
+
+0.1  Two machines are involved. Every section is labelled:
+
+     [TEST-PC]  your physical laptop/desktop (has the browser and KVM/virsh)
+     [VM]       the virtual server devops-server01 (192.168.122.149)
+                You reach it with:   ssh devops@192.168.122.149
+
+     ldap.cipherg.com and idp.cipherg.com are NOT separate machines. They are
+     two names for the same VM. You only ever log in to the VM.
+
+0.2  Rules that prevent 90% of the problems we hit while building this:
+
+     1. Paste ONE command at a time. Wait for the prompt to come back.
+        Pasting many lines at once scrambled the terminal and broke commands.
+     2. Do not use a trailing "\" to split commands over lines. Type long
+        commands on ONE line.
+     3. Do not use "!" or other special characters in lab passwords. In bash,
+        "!" can trigger history expansion and break commands.
+     4. After every phase run its CHECK. Do not continue if a check fails.
+     5. If the terminal looks scrambled: press Ctrl+C, type "clear", and
+        re-run the command.
+     6. Always use HOSTNAMES (ldap.cipherg.com), never the IP, in URLs.
+        Certificates are issued for names, not for IPs.
+     7. Never share or upload any file ending in .key.pem (private keys).
+
+0.3  Passwords used in this document (replace with your own, keep them simple):
+
+     LDAP admin password   : chosen during slapd install (example: LdapAdmin2026x)
+     john's LDAP password  : chosen with slappasswd (example: John2026x)
+     Keycloak admin pass   : chosen with add-user-keycloak.sh
+     Keystore password     : Cipherg2026x   <- used in Phases 7 and 8 EVERYWHERE
+                                              the same value, in every command.
+
+     Write them in a password manager. Never put real passwords in chat/email.
+
+
+--------------------------------------------------------------------------------
+SECTION 1. WHAT YOU ARE BUILDING (concepts in plain words)
+--------------------------------------------------------------------------------
+
+1.1  Components
+
+     OpenLDAP (slapd)   The user database. Stores users, passwords, groups.
+     Keycloak (IdP)     The login server. Shows the login page, checks the
+                        password against LDAP, then issues signed tokens.
+     Application        Any app that wants "Login with SSO". It is registered
+                        in Keycloak as a "client".
+     Certificates       Make connections encrypted (TLS) and let each side
+                        verify the other is who it claims to be.
+
+1.2  Login flow (this IS single sign-on)
+
+     User opens the app
+       -> app redirects the browser to Keycloak (idp.cipherg.com)
+       -> Keycloak checks username/password in OpenLDAP (ldaps://ldap.cipherg.com)
+       -> Keycloak sends the app a signed token
+       -> user is logged in.
+     While the Keycloak session lives, a second app logs the user in WITHOUT
+     asking for the password again.
+
+1.3  Certificate vocabulary
+
+     Private key (.key.pem)   Secret. Stays on the server. Never shared.
+     CSR (.csr.pem)           Certificate Signing Request: "please sign a cert
+                              for this name and this key". Safe to share.
+     SAN                      Subject Alternative Name: the list of hostnames
+                              a cert is valid for. Browsers REQUIRE it.
+                              A cert with only a CN (no SAN) gives
+                              ERR_CERT_COMMON_NAME_INVALID in browsers.
+     Certificate (.cert.pem)  The signed public result. Safe to share.
+     CA chain                 Intermediate CA + Root CA certs. Clients use it
+                              to trust your server certificates.
+
+     Trust chain used here:
+         Root CA  ->  Intermediate CA  ->  ldap.cipherg.com cert
+                                       ->  idp.cipherg.com  cert
+
+1.4  Ports
+
+     389   LDAP (+ StartTLS)          636   LDAPS (LDAP over TLS)
+     8080  Keycloak HTTP (not used)   8443  Keycloak HTTPS (used)
+     22    SSH
+
+
+--------------------------------------------------------------------------------
+SECTION 2. VALUES USED IN THIS LAB (quick reference)
+--------------------------------------------------------------------------------
+
+     VM name                 devops-server01
+     VM IP                   192.168.122.149   (libvirt network 192.168.122.0/24)
+     VM user                 devops
+     Hostname of the VM      ldap.cipherg.com
+     LDAP host               ldap.cipherg.com
+     Keycloak host           idp.cipherg.com
+     LDAP base DN            dc=cipherg,dc=com
+     LDAP admin DN           cn=admin,dc=cipherg,dc=com
+     Users container         ou=People,dc=cipherg,dc=com
+     Groups container        ou=Groups,dc=cipherg,dc=com
+     Test user               uid=john,ou=People,dc=cipherg,dc=com
+     Keycloak realm          cipherg
+     Keycloak admin URL      https://idp.cipherg.com:8443/auth/admin
+     Account console URL     https://idp.cipherg.com:8443/auth/realms/cipherg/account
+     Keycloak install dir    /opt/keycloak
+     Cert work folder        ~/pki   (on the VM; NEVER delete it)
+     LDAP cert folder        /etc/ldap/ssl
+
+
+--------------------------------------------------------------------------------
+SECTION 3. PREREQUISITES
+--------------------------------------------------------------------------------
+
+3.1  Knowledge/access you need
+
+     - A user with sudo on test-pc and on the VM.
+     - Basic terminal use: cd, ls, nano, copy/paste.
+     - A modern browser (Firefox or Chrome) on test-pc.
+
+3.2  test-pc requirements
+
+     - Linux (the lab used Ubuntu) with KVM/libvirt installed:
+           sudo apt install qemu-kvm libvirt-daemon-system libvirt-clients virtinst virt-manager -y
+           sudo usermod -aG libvirt,kvm $USER      (log out/in afterwards)
+     - At least 8 GB RAM free for the VM + browser, 30 GB free disk.
+     - Check KVM works:   sudo virsh list --all
+
+3.3  VM requirements
+
+     - Ubuntu Server 22.04 LTS
+     - 2 vCPU, 4 GB RAM (Keycloak is Java and needs memory), 30 GB disk
+     - Network: libvirt "default" network (NAT, 192.168.122.0/24)
+     - Internet access from the VM (apt and the Keycloak download)
+     - A user "devops" with sudo, and openssh-server installed
+
+3.4  What gets downloaded (internet needed on the VM)
+
+     - Ubuntu packages: slapd, ldap-utils, openjdk-11-jdk, unzip, openssh-server
+     - Keycloak:  https://github.com/keycloak/keycloak/releases/download/15.0.2/keycloak-15.0.2.tar.gz
+
+3.5  Decide BEFORE starting
+
+     - The domain names (here ldap.cipherg.com and idp.cipherg.com).
+     - Choose Route A (own lab CA) or Route B (your manager's CA signs your
+       CSRs). Route A needs nobody; Route B needs your manager's CA.
+     - Passwords (see 0.3).
+
+3.6  Create the VM from nothing (skip if devops-server01 already exists)   [TEST-PC]
+
+     Download the Ubuntu 22.04 server ISO, then create the VM. Example:
+
+         sudo virt-install --name devops-server01 --memory 4096 --vcpus 2 --disk size=30 --os-variant ubuntu22.04 --cdrom /path/to/ubuntu-22.04-live-server-amd64.iso --network network=default
+
+     Or use the virt-manager GUI. During install: create user "devops", tick
+     "Install OpenSSH server". Reboot when finished.
+
+     Find the VM IP and MAC:
+         sudo virsh domifaddr devops-server01
+         sudo virsh domiflist devops-server01
+
+     Pin the IP so DHCP never changes it (a changed IP breaks hosts entries
+     and certificates). Use YOUR MAC and IP:
+         sudo virsh net-update default add ip-dhcp-host '<host mac="52:54:00:08:89:23" name="devops-server01" ip="192.168.122.149"/>' --live --config
+
+     CHECK:
+         ping -c 2 192.168.122.149
+         ssh devops@192.168.122.149
+
+
+--------------------------------------------------------------------------------
+PHASE 1. PREPARE THE VM AND TEST-PC (names, hosts, time)
+--------------------------------------------------------------------------------
+WHY: Certificates are issued for NAMES. If the names do not resolve, TLS fails.
+
+1.1  [VM]  Log in and update
+         ssh devops@192.168.122.149
+         sudo apt update
+         sudo apt upgrade -y
+
+1.2  [VM]  Set the hostname and hosts file
+         sudo hostnamectl set-hostname ldap.cipherg.com
+         echo "192.168.122.149 ldap.cipherg.com idp.cipherg.com ldap idp" | sudo tee -a /etc/hosts
+
+1.3  [VM]  Make sure the clock is correct (certificates have start/end dates)
+         sudo timedatectl set-ntp true
+         date -u
+
+1.4  [VM]  Firewall
+         sudo ufw status
+         - "inactive": do nothing. Do NOT enable it for this lab.
+         - "active": sudo ufw allow 22,389,636,8080,8443/tcp
+
+1.5  [TEST-PC]  Add the names on your laptop too (so the browser finds them)
+         echo "192.168.122.149 ldap.cipherg.com idp.cipherg.com" | sudo tee -a /etc/hosts
+
+CHECK (VM):
+         hostname -f              -> ldap.cipherg.com
+         ping -c 2 idp.cipherg.com -> replies from 192.168.122.149
+CHECK (TEST-PC):
+         ping -c 2 idp.cipherg.com -> replies from 192.168.122.149
+
+NOTE: after changing the hostname, open a NEW ssh session so the prompt updates.
+
+
+--------------------------------------------------------------------------------
+PHASE 2. CERTIFICATES (keys, CSRs with SAN, CA, signing)      [VM]
+--------------------------------------------------------------------------------
+WHY: LDAPS/StartTLS and Keycloak HTTPS need server certificates signed by a CA
+     that the clients trust. We create two key pairs, two CSRs (with SAN), then
+     sign them.
+
+     Route A = you create your own lab CA and sign (used in this lab).
+     Route B = you send ONLY the CSRs to your manager's CA and receive signed
+               certificates. In both routes the final file names are the same,
+               so the rest of this document is identical.
+
+2.1  Create the work folder and the keys + CSRs (BOTH routes)
+
+         mkdir -p ~/pki
+         cd ~/pki
+         chmod 700 ~/pki
+
+     Create the config + key + CSR for each server. Paste this whole block
+     (the lines between "cat" and "EOF" must start at the left edge):
+
+         for n in ldap idp; do
+         cat > $n.cnf <<EOF
+[req]
+distinguished_name = dn
+req_extensions = v3_req
+prompt = no
+[dn]
+C = IN
+ST = Telangana
+L = Hyderabad
+O = CG Innovations
+CN = $n.cipherg.com
+emailAddress = devops@cipherg.com
+[v3_req]
+subjectAltName = DNS:$n.cipherg.com, IP:192.168.122.149
+extendedKeyUsage = serverAuth
+keyUsage = digitalSignature, keyEncipherment
+EOF
+         openssl req -new -newkey rsa:2048 -nodes -keyout $n.cipherg.com.key.pem -out $n.cipherg.com.csr.pem -config $n.cnf
+         done
+         chmod 600 *.key.pem
+
+     TIP: if pasting a big block scrambles the terminal, save the block in a
+     file with nano (for example ~/pki/make_csr.sh) and run:  bash ~/pki/make_csr.sh
+
+     CHECK the SAN is inside the CSRs:
+         openssl req -in ldap.cipherg.com.csr.pem -noout -text | grep -A1 "Alternative"
+         openssl req -in idp.cipherg.com.csr.pem  -noout -text | grep -A1 "Alternative"
+     Expected: DNS:ldap.cipherg.com, IP Address:192.168.122.149   (and idp)
+
+2.2  ROUTE A: create your own CA and sign the CSRs
+
+     (a) Root CA
+
+         openssl genrsa -out root.key.pem 4096
+
+         cat > root.cnf <<'EOF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_ca
+prompt = no
+[dn]
+C = IN
+ST = Telangana
+O = CG Innovations
+CN = CG Root CA
+[v3_ca]
+basicConstraints = critical, CA:true
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+EOF
+
+         openssl req -x509 -new -key root.key.pem -sha256 -days 3650 -config root.cnf -out root.cert.pem
+
+     (b) Intermediate CA
+
+         openssl genrsa -out intermediate.key.pem 4096
+
+         cat > inter.cnf <<'EOF'
+[req]
+distinguished_name = dn
+prompt = no
+[dn]
+C = IN
+ST = Telangana
+O = CG Innovations
+CN = CG Intermediate CA
+EOF
+
+         openssl req -new -key intermediate.key.pem -config inter.cnf -out intermediate.csr.pem
+
+         cat > inter.ext <<'EOF'
+basicConstraints = critical, CA:true, pathlen:0
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+EOF
+
+         openssl x509 -req -in intermediate.csr.pem -CA root.cert.pem -CAkey root.key.pem -CAcreateserial -sha256 -days 1825 -extfile inter.ext -out intermediate.cert.pem
+
+     (c) Chain file = intermediate first, then root
+
+         cat intermediate.cert.pem root.cert.pem > ca-chain.cert.pem
+
+     (d) Sign the two server CSRs (the SAN is restated so it is kept)
+
+         for n in ldap idp; do
+         cat > $n.ext <<EOF
+basicConstraints = CA:false
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:$n.cipherg.com, IP:192.168.122.149
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+EOF
+         openssl x509 -req -in $n.cipherg.com.csr.pem -CA intermediate.cert.pem -CAkey intermediate.key.pem -CAcreateserial -sha256 -days 825 -extfile $n.ext -out $n.cipherg.com.cert.pem
+         done
+
+2.3  ROUTE B: your manager's CA signs
+
+     1. Send ONLY ldap.cipherg.com.csr.pem and idp.cipherg.com.csr.pem.
+     2. Ask: "Please sign with the CG Intermediate CA and KEEP the Subject
+        Alternative Names from the CSR (copy extensions). Send back both
+        certificates and the ca-chain file."
+     3. Save the returned files in ~/pki as:
+            ldap.cipherg.com.cert.pem
+            idp.cipherg.com.cert.pem
+            ca-chain.cert.pem
+     4. NEVER send a .key.pem file. The CA never needs it.
+
+2.4  VERIFY (both routes, mandatory)
+
+         cd ~/pki
+         for n in ldap idp; do echo "== $n"; openssl verify -CAfile ca-chain.cert.pem -verify_hostname $n.cipherg.com $n.cipherg.com.cert.pem; openssl x509 -in $n.cipherg.com.cert.pem -noout -ext subjectAltName; openssl x509 -in $n.cipherg.com.cert.pem -noout -pubkey | openssl sha256; openssl pkey -in $n.cipherg.com.key.pem -pubout | openssl sha256; done
+
+     You MUST see for each server:
+         - "...cert.pem: OK"
+         - a "DNS:..." line under Subject Alternative Name
+         - the two SHA256 lines IDENTICAL (proves key matches certificate)
+     If anything is different, STOP and redo 2.1-2.2.
+
+     Files you now have in ~/pki (keep them forever):
+         ca-chain.cert.pem  ldap.cipherg.com.cert.pem  ldap.cipherg.com.key.pem
+         idp.cipherg.com.cert.pem  idp.cipherg.com.key.pem  (+ root/intermediate files)
+
+
+--------------------------------------------------------------------------------
+PHASE 3. INSTALL OPENLDAP                                      [VM]
+--------------------------------------------------------------------------------
+WHY: OpenLDAP is the user database that Keycloak will check passwords against.
+
+3.1  Install the packages
+         sudo apt update
+         sudo apt install slapd ldap-utils -y
+     A screen asks for the admin password. Choose one and write it down.
+
+3.2  Configure the directory
+         sudo dpkg-reconfigure slapd
+
+     Answer the prompts exactly like this:
+         Omit OpenLDAP server configuration?            No
+         DNS domain name                                cipherg.com
+         Organization name                              cipherg.com
+         Administrator password                         (your LDAP admin password)
+         Remove the database when slapd is purged?      No
+         Move old database?                             Yes
+
+     "cipherg.com" becomes the base DN  dc=cipherg,dc=com  (the root of the tree).
+
+     WARNING: NEVER run dpkg-reconfigure slapd again on a working lab. It can
+     wipe your LDAP data.
+
+3.3  Tell the client tools the defaults
+         sudo nano /etc/ldap/ldap.conf
+     Add these two lines at the end:
+         BASE dc=cipherg,dc=com
+         URI  ldap://ldap.cipherg.com
+
+3.4  Restart and check
+         sudo systemctl restart slapd
+         sudo systemctl status slapd --no-pager
+         sudo ldapsearch -Q -LLL -Y EXTERNAL -H ldapi:/// -b dc=cipherg,dc=com dn
+
+CHECK: the last command prints   dn: dc=cipherg,dc=com
+
+
+--------------------------------------------------------------------------------
+PHASE 4. CREATE CONTAINERS, A GROUP AND A TEST USER            [VM]
+--------------------------------------------------------------------------------
+WHY: Keycloak needs a place to look for users (ou=People) and a user to test.
+     LDIF = LDAP Data Interchange Format, a text file describing entries.
+
+4.1  File 1:  nano ~/base-groups.ldif
+
+         dn: ou=People,dc=cipherg,dc=com
+         objectClass: organizationalUnit
+         ou: People
+
+         dn: ou=Groups,dc=cipherg,dc=com
+         objectClass: organizationalUnit
+         ou: Groups
+
+4.2  File 2:  nano ~/group.ldif
+
+         dn: cn=developers,ou=Groups,dc=cipherg,dc=com
+         objectClass: posixGroup
+         cn: developers
+         gidNumber: 5000
+
+4.3  Create john's password hash:
+         slappasswd
+     Type john's password twice. Copy the line that starts with {SSHA}.
+
+4.4  File 3:  nano ~/user.ldif   (paste your {SSHA} hash on the userPassword line)
+
+         dn: uid=john,ou=People,dc=cipherg,dc=com
+         objectClass: inetOrgPerson
+         objectClass: posixAccount
+         objectClass: shadowAccount
+         uid: john
+         sn: Doe
+         givenName: John
+         cn: John Doe
+         displayName: John Doe
+         mail: john@cipherg.com
+         uidNumber: 10000
+         gidNumber: 5000
+         userPassword: {SSHA}DreLcGnoG5WxJJE0r5yjD36oH/CFCyPc
+         loginShell: /bin/bash
+         homeDirectory: /home/john
+
+     (In the real files, lines start at the left edge, no leading spaces.)
+
+4.5  Load them IN THIS ORDER (each asks for the LDAP admin password)
+         sudo ldapadd -x -D cn=admin,dc=cipherg,dc=com -W -f ~/base-groups.ldif
+         sudo ldapadd -x -D cn=admin,dc=cipherg,dc=com -W -f ~/group.ldif
+         sudo ldapadd -x -D cn=admin,dc=cipherg,dc=com -W -f ~/user.ldif
+
+CHECK:
+         ldapsearch -x -LLL -b dc=cipherg,dc=com '(uid=john)' cn mail
+     Shows John's entry.
+     Check john's password works:
+         ldapwhoami -x -D uid=john,ou=People,dc=cipherg,dc=com -W
+     Prints:  dn:uid=john,ou=People,dc=cipherg,dc=com
+
+
+--------------------------------------------------------------------------------
+PHASE 5. ENABLE TLS ON OPENLDAP (StartTLS on 389 + LDAPS on 636)   [VM]
+--------------------------------------------------------------------------------
+WHY: Passwords must not travel in clear text between Keycloak and LDAP.
+
+5.1  Install the certificate files with the right permissions
+         sudo mkdir -p /etc/ldap/ssl
+         sudo cp ~/pki/ca-chain.cert.pem          /etc/ldap/ssl/ca-chain.cert.pem
+         sudo cp ~/pki/ldap.cipherg.com.cert.pem  /etc/ldap/ssl/ldap.cipherg.com.cert.pem
+         sudo cp ~/pki/ldap.cipherg.com.key.pem   /etc/ldap/ssl/ldap.cipherg.com.key.pem
+         sudo chown root:openldap /etc/ldap/ssl/ldap.cipherg.com.key.pem
+         sudo chmod 640 /etc/ldap/ssl/ldap.cipherg.com.key.pem
+         sudo chmod 644 /etc/ldap/ssl/ca-chain.cert.pem /etc/ldap/ssl/ldap.cipherg.com.cert.pem
+
+     The "openldap" service user MUST be able to read the key, and nobody
+     else. Wrong permissions is the number one cause of TLS failure.
+
+5.2  Tell slapd which files to use:  nano ~/enable-tls.ldif
+
+         dn: cn=config
+         changetype: modify
+         replace: olcTLSCACertificateFile
+         olcTLSCACertificateFile: /etc/ldap/ssl/ca-chain.cert.pem
+         -
+         replace: olcTLSCertificateKeyFile
+         olcTLSCertificateKeyFile: /etc/ldap/ssl/ldap.cipherg.com.key.pem
+         -
+         replace: olcTLSCertificateFile
+         olcTLSCertificateFile: /etc/ldap/ssl/ldap.cipherg.com.cert.pem
+
+     All three settings are in ONE block on purpose, so slapd can check the
+     key against the certificate immediately. Apply it:
+         sudo ldapmodify -Y EXTERNAL -H ldapi:/// -f ~/enable-tls.ldif
+
+5.3  Enable port 636 (LDAPS)
+         sudo sed -i 's|^SLAPD_SERVICES=.*|SLAPD_SERVICES="ldap:/// ldapi:/// ldaps:///"|' /etc/default/slapd
+         grep SLAPD_SERVICES /etc/default/slapd
+
+5.4  Make the command-line tools trust your CA
+         echo "TLS_CACERT /etc/ldap/ssl/ca-chain.cert.pem" | sudo tee -a /etc/ldap/ldap.conf
+         echo "TLS_REQCERT demand" | sudo tee -a /etc/ldap/ldap.conf
+
+5.5  Restart
+         sudo systemctl restart slapd
+         sudo ss -tlnp | grep -E ':389|:636'
+
+CHECK (each must print "anonymous"):
+         ldapwhoami -x -ZZ -H ldap://ldap.cipherg.com
+         ldapwhoami -x -H ldaps://ldap.cipherg.com
+
+     If slapd fails to start:
+         sudo journalctl -u slapd -n 30
+         sudo dmesg | grep -i apparmor
+
+
+--------------------------------------------------------------------------------
+PHASE 6. INSTALL KEYCLOAK 15.0.2                               [VM]
+--------------------------------------------------------------------------------
+WHY: Keycloak is the Identity Provider (the login server).
+
+6.1  Install Java and download Keycloak
+         sudo apt install openjdk-11-jdk unzip -y
+         java -version
+         cd /tmp
+         wget https://github.com/keycloak/keycloak/releases/download/15.0.2/keycloak-15.0.2.tar.gz
+         tar -xzf keycloak-15.0.2.tar.gz
+         sudo mv keycloak-15.0.2 /opt/keycloak
+
+6.2  Create a dedicated service user
+         sudo groupadd keycloak
+         sudo useradd -r -g keycloak -d /opt/keycloak -s /sbin/nologin keycloak
+
+6.3  Copy the launcher scripts
+         sudo mkdir /etc/keycloak
+         sudo cp /opt/keycloak/docs/contrib/scripts/systemd/wildfly.conf /etc/keycloak/keycloak.conf
+         sudo cp /opt/keycloak/docs/contrib/scripts/systemd/launch.sh /opt/keycloak/bin/
+
+6.4  Edit the launcher:  sudo nano /opt/keycloak/bin/launch.sh
+     Make the file contain exactly:
+
+         #!/bin/bash
+         if [ "x$WILDFLY_HOME" = "x" ]; then
+         WILDFLY_HOME="/opt/keycloak"
+         fi
+         if [[ "$1" == "domain" ]]; then
+         $WILDFLY_HOME/bin/domain.sh -c $2 -b $3
+         else
+         $WILDFLY_HOME/bin/standalone.sh -c $2 -b $3
+         fi
+
+6.5  Create the Keycloak admin user FIRST, then fix ownership (order matters,
+     the admin script creates files that must end up owned by "keycloak")
+         sudo /opt/keycloak/bin/add-user-keycloak.sh -u admin
+     (enter a password, keep it simple: no "!")
+         sudo chown -R keycloak: /opt/keycloak
+         sudo chmod o+x /opt/keycloak/bin/
+
+6.6  Create the service:  sudo nano /etc/systemd/system/keycloak.service
+
+         [Unit]
+         Description=The Keycloak Server
+         After=syslog.target network.target slapd.service
+         Wants=slapd.service
+         Before=httpd.service
+
+         [Service]
+         Environment=LAUNCH_JBOSS_IN_BACKGROUND=1
+         EnvironmentFile=/etc/keycloak/keycloak.conf
+         User=keycloak
+         Group=keycloak
+         LimitNOFILE=102642
+         PIDFile=/var/run/keycloak/keycloak.pid
+         ExecStart=/opt/keycloak/bin/launch.sh $WILDFLY_MODE $WILDFLY_CONFIG $WILDFLY_BIND
+         StandardOutput=null
+
+         [Install]
+         WantedBy=multi-user.target
+
+     (Lines start at the left edge in the real file. The extra "After=...slapd"
+     and "Wants=slapd" make Keycloak start after OpenLDAP.)
+
+6.7  Start it
+         sudo systemctl daemon-reload
+         sudo systemctl enable --now keycloak
+         sudo tail -f /opt/keycloak/standalone/log/server.log
+
+     Wait for a line like:   Keycloak 15.0.2 (WildFly Core ...) started
+     (30 to 90 seconds). Press Ctrl+C to stop watching the log.
+
+CHECK:
+         sudo ss -tlnp | grep -E '8080|8443'
+         curl -I http://localhost:8080/auth/
+     NOTE: Keycloak 15 already listens on 8443, but with its OWN self-signed
+     certificate. Phase 7 replaces it with YOUR certificate.
+
+
+--------------------------------------------------------------------------------
+PHASE 7. HTTPS ON KEYCLOAK WITH YOUR idp CERTIFICATE            [VM]
+--------------------------------------------------------------------------------
+WHY: Keycloak (Java) needs the certificate + key inside a keystore file.
+     Pipeline:  cert + key + chain  ->  idp.p12  ->  keycloak.jks
+
+     Use ONE simple keystore password everywhere (here: Cipherg2026x).
+
+7.1  Build the keystore (run ONE command at a time, check each result)
+         cd ~/pki
+         rm -f idp.p12 keycloak.jks
+         openssl pkcs12 -export -in idp.cipherg.com.cert.pem -inkey idp.cipherg.com.key.pem -certfile ca-chain.cert.pem -name idp -out idp.p12 -passout pass:Cipherg2026x
+         ls -la idp.p12
+         keytool -importkeystore -srckeystore idp.p12 -srcstoretype PKCS12 -srcstorepass Cipherg2026x -destkeystore keycloak.jks -deststoretype JKS -deststorepass Cipherg2026x
+         ls -la keycloak.jks
+         keytool -list -keystore keycloak.jks -storepass Cipherg2026x
+
+     CHECK: idp.p12 and keycloak.jks both exist; keytool -list shows 1 entry
+     "idp" of type PrivateKeyEntry.
+     (If keycloak.jks is missing, one of the two commands above failed. Read
+     its error. "Illegal option" means the command was broken across lines.)
+
+7.2  Copy it into Keycloak
+         sudo cp keycloak.jks /opt/keycloak/standalone/configuration/keycloak.jks
+         sudo chown keycloak: /opt/keycloak/standalone/configuration/keycloak.jks
+         sudo chmod 640 /opt/keycloak/standalone/configuration/keycloak.jks
+         ls -la /opt/keycloak/standalone/configuration/keycloak.jks
+
+7.3  Tell Keycloak to use it (paste the whole block at once)
+
+         sudo -u keycloak /opt/keycloak/bin/jboss-cli.sh --connect <<'EOF'
+/core-service=management/security-realm=UndertowRealm:add()
+/core-service=management/security-realm=UndertowRealm/server-identity=ssl:add(keystore-path=keycloak.jks, keystore-relative-to=jboss.server.config.dir, keystore-password=Cipherg2026x)
+/subsystem=undertow/server=default-server/https-listener=https:write-attribute(name=security-realm, value=UndertowRealm)
+reload
+EOF
+
+     Each line should answer {"outcome" => "success"}. Wait 30-60 seconds.
+
+CHECK:
+         sudo ss -tlnp | grep 8443
+         curl --cacert ~/pki/ca-chain.cert.pem -I https://idp.cipherg.com:8443/auth/
+     Expected: HTTP/2 200 and NO certificate error. That proves Keycloak
+     serves YOUR certificate. (With the default self-signed cert, curl would
+     complain.)
+
+     Do NOT run  sslRequired=NONE  (old tutorials). Not needed with real certs.
+
+
+--------------------------------------------------------------------------------
+PHASE 8. LET KEYCLOAK TRUST YOUR CA (needed for ldaps://)       [VM]
+--------------------------------------------------------------------------------
+WHY: Keycloak is Java and ignores the Ubuntu CA store. For ldaps:// it needs
+     its own truststore containing your CA certificates.
+
+8.1  Split the chain file into its two certificates (do this FIRST)
+         cd ~/pki
+         awk '/BEGIN CERT/{n++} {print > ("ca-part-" n ".pem")}' ca-chain.cert.pem
+         ls -la ca-part-*
+         grep -c "BEGIN CERTIFICATE" ca-part-1.pem ca-part-2.pem
+     CHECK: two files exist, each with 1 certificate.
+     (keytool imports only the FIRST certificate of a multi-cert file, which is
+     why we split it.)
+
+8.2  Create the truststore (one command at a time)
+         sudo keytool -importcert -alias cg-intermediate -file ca-part-1.pem -keystore /opt/keycloak/standalone/configuration/truststore.jks -storepass Cipherg2026x -noprompt
+         sudo keytool -importcert -alias cg-root -file ca-part-2.pem -keystore /opt/keycloak/standalone/configuration/truststore.jks -storepass Cipherg2026x -noprompt
+         sudo chown keycloak: /opt/keycloak/standalone/configuration/truststore.jks
+         keytool -list -keystore /opt/keycloak/standalone/configuration/truststore.jks -storepass Cipherg2026x
+     CHECK: the list shows 2 entries (cg-intermediate and cg-root).
+
+8.3  Register the truststore in Keycloak (paste as one block)
+
+         sudo -u keycloak /opt/keycloak/bin/jboss-cli.sh --connect <<'EOF'
+/subsystem=keycloak-server/spi=truststore:add
+/subsystem=keycloak-server/spi=truststore/provider=file:add(enabled=true,properties={file="/opt/keycloak/standalone/configuration/truststore.jks",password="Cipherg2026x",hostname-verification-policy="WILDCARD",disabled="false"})
+reload
+EOF
+
+     Both add commands should answer {"outcome" => "success"}.
+     ("already exists" on a re-run is harmless.)
+
+CHECK:
+         sudo -u keycloak /opt/keycloak/bin/jboss-cli.sh --connect --command="/subsystem=keycloak-server/spi=truststore/provider=file:read-resource"
+     Look for the correct "file" path and "disabled" => "false".
+         curl --cacert ~/pki/ca-chain.cert.pem -I https://idp.cipherg.com:8443/auth/
+     Still HTTP/2 200 after the reload.
+
+
+--------------------------------------------------------------------------------
+PHASE 9. MAKE YOUR BROWSER TRUST THE CA                         [TEST-PC]
+--------------------------------------------------------------------------------
+WHY: Your browser must trust your CA or it shows a certificate warning.
+
+9.1  Copy the CA chain from the VM to your laptop
+         scp devops@192.168.122.149:~/pki/ca-chain.cert.pem ~/ca-chain.cert.pem
+
+9.2  Import it into the browser
+     Firefox : Settings > Privacy & Security > View Certificates > Authorities
+               > Import > tick "Trust this CA to identify websites".
+     Chrome/Edge : Settings > Privacy and security > Security > Manage
+               certificates > Authorities > Import > tick "Trust for
+               identifying websites".
+     Restart the browser completely.
+
+CHECK: open https://idp.cipherg.com:8443/auth/
+       You see the Keycloak welcome page with a padlock and NO warning.
+       (A warning here means: CA not imported, or the cert has no SAN, or
+       the hosts entry on TEST-PC is missing.)
+
+
+--------------------------------------------------------------------------------
+PHASE 10. REALM + LDAP USER FEDERATION                          [BROWSER]
+--------------------------------------------------------------------------------
+WHY: A realm is an isolated space with its own users and apps. User
+     federation tells Keycloak to read users from OpenLDAP.
+
+10.1 Open https://idp.cipherg.com:8443/auth/admin and sign in as "admin"
+     (the password from step 6.5).
+
+10.2 Create the realm
+     Hover over "Master" (top left) > "Add realm" > Name: cipherg > Create.
+     From now on work ONLY in realm "cipherg". Never configure things in
+     "master" (it is for administering Keycloak itself).
+
+10.3 Add LDAP: left menu "User Federation" > "Add provider" > "ldap".
+     Fill in:
+
+         Edit Mode                READ_ONLY   (WRITABLE only if Keycloak must
+                                              write changes back to LDAP)
+         Vendor                   Other
+         Username LDAP attribute  uid
+         RDN LDAP attribute       uid
+         UUID LDAP attribute      entryUUID    (NOT uid)
+         User Object Classes      inetOrgPerson, posixAccount, shadowAccount
+         Connection URL           ldaps://ldap.cipherg.com:636
+         Users DN                 ou=People,dc=cipherg,dc=com
+         Bind Type                simple
+         Bind DN                  cn=admin,dc=cipherg,dc=com
+         Bind Credential          (your LDAP admin password)
+         Use Truststore SPI       Only for ldaps   (default)
+
+10.4 Click "Test connection"      -> must say Success
+     Click "Test authentication"  -> must say Success
+     Click "Save".
+     Click "Synchronize all users" -> "1 imported user".
+
+10.5 Fix the name mapping (otherwise the user shows as "John Doe Doe")
+     User Federation > ldap > Mappers > "first name":
+       change "LDAP Attribute" from  cn  to  givenName > Save.
+     Then go back to the ldap provider and click "Synchronize all users".
+
+CHECK:
+     Users > View all users shows "john".
+     Open john > Details: the "Federation Link" field names your ldap provider
+     (this proves john comes from LDAP and not from Keycloak itself).
+
+     Sign in as john:
+         https://idp.cipherg.com:8443/auth/realms/cipherg/account
+     Use john's LDAP password (from slappasswd), NOT the Keycloak admin
+     password. You reach the account console.
+
+
+--------------------------------------------------------------------------------
+PHASE 11. REGISTER AN APPLICATION AND PROVE SSO                 [BROWSER]
+--------------------------------------------------------------------------------
+WHY: Logging in to Keycloak is only half of SSO. A real application must be
+     registered as a "client" and must trust the login.
+
+11.1 Create the client (realm cipherg)
+     Clients > Create
+         Client ID         myapp          (use your real app's name)
+         Client Protocol   openid-connect
+     Save, then set:
+         Access Type             confidential  (app has a backend)
+                                 public        (browser-only app)
+         Standard Flow Enabled   ON
+         Valid Redirect URIs     https://YOUR-APP-HOST/*
+         Web Origins             +
+     Save. For "confidential", open the "Credentials" tab and copy the Secret.
+
+11.2 Settings to give the application (any OIDC library asks for these)
+
+         Discovery/Issuer URL : https://idp.cipherg.com:8443/auth/realms/cipherg/.well-known/openid-configuration
+         Client ID            : myapp
+         Client Secret        : (from the Credentials tab)
+
+     The MACHINE RUNNING THE APP must also:
+       a) have "192.168.122.149 idp.cipherg.com" in its /etc/hosts, and
+       b) trust ca-chain.cert.pem (Node: NODE_EXTRA_CA_CERTS=/path/ca-chain.cert.pem,
+          Python: REQUESTS_CA_BUNDLE, Java: import into its truststore).
+     If the app is SAML-only, choose protocol "saml" for the client instead.
+
+11.3 Prove real SSO with a second client (no app needed)
+     Clients > Create > Client ID: test-app, protocol openid-connect > Save.
+     Access Type public, Valid Redirect URIs:
+         https://idp.cipherg.com:8443/auth/realms/cipherg/account/*
+     Save.
+     In the SAME browser where john is still logged in, open:
+
+         https://idp.cipherg.com:8443/auth/realms/cipherg/protocol/openid-connect/auth?client_id=test-app&redirect_uri=https://idp.cipherg.com:8443/auth/realms/cipherg/account/&response_type=code&scope=openid
+
+     You are redirected back WITHOUT being asked for a password (the address
+     bar shows ?code=...). A second app accepted the first login: that is SSO.
+
+11.4 Optional: send LDAP groups to the app
+     User Federation > ldap > Mappers > Create, type "group-ldap-mapper",
+     LDAP Groups DN  ou=Groups,dc=cipherg,dc=com.
+     Then add a "Group Membership" mapper to the client (Clients > myapp >
+     Mappers).
+
+
+--------------------------------------------------------------------------------
+PHASE 12. FINAL VERIFICATION CHECKLIST
+--------------------------------------------------------------------------------
+     [ ] hostname -f on the VM prints ldap.cipherg.com
+     [ ] ldapwhoami -x -ZZ -H ldap://ldap.cipherg.com        prints anonymous
+     [ ] ldapwhoami -x -H ldaps://ldap.cipherg.com           prints anonymous
+     [ ] ldapsearch finds uid=john
+     [ ] curl --cacert ~/pki/ca-chain.cert.pem -I https://idp.cipherg.com:8443/auth/
+         returns HTTP/2 200 with no certificate error
+     [ ] Browser opens https://idp.cipherg.com:8443/auth/ with no warning
+     [ ] Keycloak "Test connection" and "Test authentication" = Success
+     [ ] john is listed under Users and has a Federation Link
+     [ ] john signs in at the account console with his LDAP password
+     [ ] test-app/myapp logs in through Keycloak without a second password
+     When all boxes are ticked, the SSO setup is complete.
+
+
+--------------------------------------------------------------------------------
+SECTION 13. DAILY USE OF THE LAB (start, stop, snapshot, backup)
+--------------------------------------------------------------------------------
+
+13.1 Start                                              [TEST-PC] then [VM]
+         sudo virsh start devops-server01      (wait about 2 minutes)
+         ssh devops@192.168.122.149
+         date -u                               (must be correct)
+         sudo systemctl status slapd keycloak --no-pager | grep Active
+         ldapwhoami -x -H ldaps://ldap.cipherg.com
+         curl -sI --cacert ~/pki/ca-chain.cert.pem https://idp.cipherg.com:8443/auth/ | head -1
+     Start order if manual: OpenLDAP first, then Keycloak.
+
+13.2 Stop (clean shutdown, never force off)
+     [BROWSER] sign out.
+     [VM]      sudo systemctl stop keycloak
+               sudo systemctl stop slapd
+               exit
+     [TEST-PC] sudo virsh shutdown devops-server01
+               sudo virsh list --all           (shows: shut off)
+     NEVER use "virsh destroy" or power-off: it can corrupt the Keycloak
+     database and the LDAP database.
+
+13.3 Snapshot before every experiment                   [TEST-PC, VM shut off]
+         sudo virsh snapshot-create-as devops-server01 sso-working-v1 "SSO working"
+         sudo virsh snapshot-list devops-server01
+     Restore:
+         sudo virsh snapshot-revert devops-server01 sso-working-v1
+     (If snapshots are not supported for your disk format, copy the disk file
+      while the VM is off: sudo virsh domblklist devops-server01 shows its path.)
+     Also save the VM definition:
+         sudo virsh dumpxml devops-server01 > ~/devops-server01.xml
+
+13.4 Data backup                                                       [VM]
+         mkdir -p ~/backup
+         sudo slapcat -n 0 -l ~/backup/ldap-config.ldif
+         sudo slapcat -n 1 -l ~/backup/ldap-data.ldif
+         sudo systemctl stop keycloak
+         sudo tar czf ~/backup/keycloak-data.tgz /opt/keycloak/standalone/data /opt/keycloak/standalone/configuration
+         sudo systemctl start keycloak
+         tar czf ~/backup/pki.tgz ~/pki
+     Then copy it off the VM:  [TEST-PC]  scp -r devops@192.168.122.149:~/backup ~/sso-backup
+
+13.5 Rules for daily practice
+     DO:
+       - Take a snapshot before each experiment; change ONE thing at a time.
+       - Check "date -u" whenever certificates fail.
+       - Practise in realm cipherg, not master.
+     DO NOT:
+       - Re-run dpkg-reconfigure slapd (can wipe LDAP data).
+       - Re-run add-user-keycloak.sh or the jboss-cli "add" blocks.
+       - Force-power-off the VM, or change its hostname/IP/hosts entries.
+       - Share any .key.pem file, or expose ports 389/636/8443 to the internet.
+       - Delete ~/pki.
+
+13.6 Certificate expiry (when to redo Phase 2)
+         Server certs        825 days   (about 3 years after creation)
+         Intermediate CA     1825 days  (5 years)
+         Root CA             3650 days  (10 years)
+     Check any time:
+         openssl x509 -in ~/pki/idp.cipherg.com.cert.pem -noout -dates
+
+
+--------------------------------------------------------------------------------
+SECTION 14. TROUBLESHOOTING
+--------------------------------------------------------------------------------
+
+ SYMPTOM                                    CAUSE / FIX
+ -----------------------------------------  ------------------------------------
+ ssh: connection timed out                  VM not running/booted: sudo virsh list --all ; sudo virsh start devops-server01
+ ssh: connection refused                    openssh-server missing: use virsh console, sudo apt install openssh-server -y
+ ssh: no route to host                      IP changed: sudo virsh domifaddr devops-server01 (reserve it, see 3.6)
+ ssh: host key verification failed          VM rebuilt: ssh-keygen -R 192.168.122.149
+ certificate is not yet valid               VM clock wrong: sudo timedatectl set-ntp true ; date -u
+ ldap_start_tls: Connect error              Wrong TLS_CACERT path or key permissions: sudo journalctl -u slapd -n 30
+ slapd will not start after TLS change      Key not root:openldap/640, or key does not match cert (redo 2.4)
+ ldaps works with openssl but not ldapsearch Missing TLS_CACERT line in /etc/ldap/ldap.conf
+ keytool: Illegal option                    Command broken across lines: type it on ONE line
+ keycloak.jks: No such file                 The openssl pkcs12 or keytool -importkeystore step failed: redo 7.1 step by step
+ ca-part-1.pem: No such file                You skipped 8.1 (the awk split)
+ curl: SSL certificate problem (8443)       Keycloak still uses its default cert: redo 7.3, wait 60 s
+ Browser: ERR_CERT_COMMON_NAME_INVALID      Certificate has no SAN: redo Phase 2 with SAN
+ Browser: unknown authority / not secure    CA not imported in the browser (Phase 9) or hosts entry missing
+ Test connection fails (ldaps://)           CA missing in truststore.jks / reload not done / IP used instead of name
+ "PKIX path building failed"                Truststore problem: redo Phase 8 and check keytool -list shows 2 entries
+ Test authentication fails                  Wrong bind DN or password, or typo in dc=cipherg,dc=com
+ Users do not sync                          Wrong Users DN or object classes
+ john exists but cannot log in              Test: ldapwhoami -x -D uid=john,ou=People,dc=cipherg,dc=com -W -H ldaps://ldap.cipherg.com
+ Invalid redirect URI (in the app)          Add the exact app URL to the client's Valid Redirect URIs
+ Keycloak page does not load                sudo systemctl status keycloak ; tail -f /opt/keycloak/standalone/log/server.log
+ Name shows "John Doe Doe"                  Fix the first name mapper (10.5)
+
+
+--------------------------------------------------------------------------------
+SECTION 15. MISTAKES MADE WHILE BUILDING THIS LAB (so you do not repeat them)
+--------------------------------------------------------------------------------
+     1. Pasted several commands at once: the terminal scrambled them and
+        keytool reported "Illegal option". Paste ONE command at a time.
+     2. Used a password ending in "!": bash can mangle it. Use plain letters
+        and numbers in lab passwords.
+     3. Ran "cp keycloak.jks ..." before the file existed (the earlier openssl/
+        keytool commands had failed silently in the scrolling output).
+     4. Ran the truststore import before splitting the chain with awk.
+     5. Old notes had typos (dc=localadmin instead of dc=localdomain) and the
+        wrong UUID attribute (uid). Use dc=cipherg,dc=com and entryUUID.
+     6. First certificates had no SAN, so browsers refused them. Always put
+        the SAN in the CSR and make sure the CA keeps it.
+     7. Passwords were typed into a chat window while troubleshooting: rotate
+        any password that was shared.
+
+
+--------------------------------------------------------------------------------
+SECTION 16. SECURITY NOTES (this is a LAB; for production change these)
+--------------------------------------------------------------------------------
+     - Upgrade Keycloak: 15.0.2 is end-of-life. Newer versions (17+) use the
+       Quarkus distribution with different install/HTTPS/truststore steps.
+     - Replace the lab CA with the company CA (Route B).
+     - Do not bind Keycloak to LDAP as "cn=admin". Create a read-only service
+       account and use it as the Bind DN.
+     - Use strong, unique passwords; store them in a password manager.
+     - Keep Keycloak behind a firewall; expose only what is needed.
+     - Back up ~/pki and keep CA private keys (root.key.pem, intermediate.key.pem)
+       offline or in a safe place. Anyone with them can issue trusted certs.
+     - Enable two-factor authentication for admins and users where possible.
+
+
+--------------------------------------------------------------------------------
+SECTION 17. QUICK REFERENCE (most-used commands)
+--------------------------------------------------------------------------------
+     Log in to the VM          ssh devops@192.168.122.149
+     VM start / stop           sudo virsh start|shutdown devops-server01   (TEST-PC)
+     Service status            sudo systemctl status slapd keycloak
+     Restart services          sudo systemctl restart slapd ; sudo systemctl restart keycloak
+     LDAP log                  sudo journalctl -u slapd -n 30
+     Keycloak log              sudo tail -f /opt/keycloak/standalone/log/server.log
+     Search LDAP               ldapsearch -x -LLL -b dc=cipherg,dc=com '(uid=john)'
+     Test StartTLS / LDAPS     ldapwhoami -x -ZZ -H ldap://ldap.cipherg.com
+                               ldapwhoami -x -H ldaps://ldap.cipherg.com
+     Test Keycloak HTTPS       curl --cacert ~/pki/ca-chain.cert.pem -I https://idp.cipherg.com:8443/auth/
+     Show cert dates / SAN     openssl x509 -in FILE -noout -dates -ext subjectAltName
+     Verify a cert             openssl verify -CAfile ~/pki/ca-chain.cert.pem FILE
+     Keycloak admin console    https://idp.cipherg.com:8443/auth/admin
+     Account console           https://idp.cipherg.com:8443/auth/realms/cipherg/account
+     OIDC discovery URL        https://idp.cipherg.com:8443/auth/realms/cipherg/.well-known/openid-configuration
+
+================================================================================
+ END OF DOCUMENT
+================================================================================
+
+admin (manage Keycloak)	https://idp.cipherg.com:8443/auth/admin	    Keycloak admin password (from Phase 6.5)
+john (normal user)	https://idp.cipherg.com:8443/auth/realms/cipherg/account	john's LDAP password (from slappasswd)
+Your application	Redirects to the cipherg realm automatically	john's LDAP password
+
+=========================================================================================================================================================================
+
+CREATION OF NEW USER IN KEYCLOAT FROM LDAP 
+---------------------------------------------
+
+Step 1: Check what's already used
+-----------------------------------
+Every user needs a unique uid (login name) and a unique uidNumber. Never reuse john's 10000.
+
+ldapsearch -x -LLL -b ou=People,dc=cipherg,dc=com '(objectClass=posixAccount)' uid uidNumber
+
+John is 10000, so mary gets 10001. For the next user, use 10002, and so on.
+
+
+Step 2: Create the password hash
+----------------------------------
+slappasswd
+
+Type mary's password twice (for example Mary2026x, with no !). Copy the whole line it prints, starting with {SSHA}2nuroOB8cDE2JCvXe0nUd/gtVZfZ4n9l   (pavan user) and passwd is Cipherg2026!
+
+
+The hash is what gets stored in LDAP, so the plain password is never saved.
+
+Step 3: Write the LDIF file
+-------------------------------
+sudo vi ~/pavan.ldif
+
+dn: uid=mary,ou=People,dc=cipherg,dc=com
+objectClass: inetOrgPerson
+objectClass: posixAccount
+objectClass: shadowAccount
+uid: pavan
+sn: bathina
+givenName: pavan
+cn: pavan bathina
+displayName: pavan bathina
+mail: pavan@cipherg.com
+uidNumber: 10001
+gidNumber: 5000
+userPassword: {SSHA}2nuroOB8cDE2JCvXe0nUd/gtVZfZ4n9l
+loginShell: /bin/bash
+homeDirectory: /home/pavan
+
+Line	                Meaning
+
+dn:	                Full path of the entry. It must end with ou=People,dc=cipherg,dc=com
+objectClass 	        The types of data allowed on the entry (person, Linux account, shadow password)
+uid	                The login name (mary). It must match the uid= in the dn
+sn / givenName / cn	Surname, first name, full name. sn and cn are required
+mail	                Email. Keycloak and apps use it
+uidNumber        	Unique Linux user number (10001)
+gidNumber	        Primary group number (5000 = developers)
+userPassword	        The {SSHA} hash from step 2
+
+
+Step 4: Add the user to LDAP
+--------------------------------------------------------------------------
+sudo ldapadd -x -D cn=admin,dc=cipherg,dc=com -W -f ~/pavan.ldif
+
+Enter the LDAP admin password (not mary's). Expected output:
+
+adding new entry "uid=pavan,ou=People,dc=cipherg,dc=com"
+
+Step 5: Verify in LDAP
+---------------------------------------------------------------------------------
+ldapsearch -x -LLL -b dc=cipherg,dc=com '(uid=pavan)' cn mail uidNumber
+
+Test pavan pasword:-
+ldapwhoami -x -D uid=pavan,ou=People,dc=cipherg,dc=com -W -H ldaps://ldap.cipherg.com
+
+Step 6: Get his into Keycloak
+---------------------------------------------------------------------------------
+You don't need to create his in Keycloak. It reads LDAP. Two ways:
+
+Manually: Keycloak admin → realm cipherg → User Federation → ldap → Synchronize all users. It reports "1 imported user".
+Automatically: the first time pavan logs in, Keycloak finds his in LDAP and imports him
+Check: Users → View all users shows pavan, and his Details tab has a Federation Link naming your ldap provider.
+=============================================================================================================================================================
+Change a user's password:
+--------------------------------
+ldappasswd -x -D cn=admin,dc=cipherg,dc=com -W -S uid=pavan,ou=People,dc=cipherg,dc=com
+
+Change an attribute (for example her email): 
+make 
+vi ~/change.ldif:
+
+dn: uid=pavan,ou=People,dc=cipherg,dc=com
+changetype: modify
+replace: mail
+mail: pavan.bathin@cipherg.com
+
+sudo ldapmodify -x -D cn=admin,dc=cipherg,dc=com -W -f ~/change.ldif
+
+Then Synchronize all users in Keycloak (or use "Sync changed users").
+=====================================================================================================================================================================
+
+Delete a user:
+-------------------------------
+ldapdelete -x -D cn=admin,dc=cipherg,dc=com -W uid=pavan,ou=People,dc=cipherg,dc=com
+
+After this, the user's copy in Keycloak stays until you remove it, or a "Remove invalid users" sync runs. Make a snapshot or backup first. Deleting is permanent.
+
+List all users:
+ldapsearch -x -LLL -b ou=People,dc=cipherg,dc=com '(objectClass=inetOrgPerson)' uid cn mail
+==========================================================================================================================================================================
+
+
+user :- ganesh 
+passwd:-Cipherg2026!
+{SSHA}qB1L4yemWksarXAj32MKsp4Qoed5XfrJ
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
