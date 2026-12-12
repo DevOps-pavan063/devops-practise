@@ -1,0 +1,788 @@
+              YOUR PHYSICAL SYSTEM
+                    Ubuntu OS
+                        |
+                  KVM + QEMU
+                        |
+                  Virtual Network
+                        |
+          +-------------+-------------+
+          |             |             |
+       VM 1           VM 2           VM 3
+      ldap01        devops01         app01
+       Ubuntu        Ubuntu         Ubuntu
+          |             |             |
+       OpenLDAP      Jenkins         Docker
+       Keycloak      Ansible         Kubernetes
+       DNS           Git             Nginx
+          |             |             |
+          +-------------+-------------+
+                        |
+                   SSH Access
+                   
+                   
+=====================================================================================================================================================
+       
+STEP 1: Check Your Ubuntu System
+
+Before installing anything, we need to understand your computer's hardware.
+1.1 Open your Ubuntu terminal
+
+Press:
+
+Ctrl + Alt + T
+1.2 Check your Ubuntu version
+
+Execute:
+
+lsb_release -a
+
+Explanation: This displays your installed Ubuntu version.
+1.3 Check RAM
+
+free -h
+
+Explanation: Displays your total RAM and currently available memory.
+1.4 Check CPU
+
+lscpu
+
+Explanation: Displays processor details, including CPU architecture and virtualization capabilities.
+1.5 Check CPU cores
+
+nproc
+
+Explanation: Displays the number of available processing units.
+1.6 Check available storage
+
+df -h
+
+Explanation: Displays available disk space. We need sufficient storage for virtual machines.
+1.7 Check virtualization support
+
+Execute:
+
+sudo apt update
+
+Then:
+
+sudo apt install cpu-checker -y
+
+Finally:
+
+kvm-ok
+
+Expected output:
+INFO: /dev/kvm exists
+KVM acceleration can be used
+
+This means your processor supports KVM virtualization and it is available to Ubuntu.
+=====================================================================================================================================================
+
+
+Step 2: Install KVM and virtualization packages
+Open your Ubuntu Terminal and run these commands.
+
+2.1 — Update package information
+sudo apt update
+This refreshes Ubuntu's software package information.
+
+2.2 — Install virtualization packages
+sudo apt install -y qemu-kvm libvirt-daemon-system libvirt-clients virtinst bridge-utils
+
+These packages provide:
+- QEMU/KVM: Runs virtual machines.
+- libvirt: Manages virtual machines.
+- virtinst: Creates virtual machines from the terminal.
+- bridge-utils: Provides network bridging utilities.
+
+2.3 — Enable the virtualization service
+sudo systemctl enable --now libvirtd
+
+2.4 — Verify the service
+sudo systemctl status libvirtd
+
+Look for:
+Active: active (running)
+
+=====================================================================================================================================================
+
+Step 3: Configure virtual machine networking
+We'll use libvirt's default NAT network. This allows your VM to access the internet through your existing Ubuntu connection.
+
+3.1 — Check available virtual networks
+Run:
+
+sudo virsh net-list --all
+
+You may see something like:
+ Name      State      Autostart   Persistent
+----------------------------------------------
+ default   inactive   no          yes
+ 
+ If default is inactive, continue to the next command.
+ 3.2 — Start the default network
+Run:
+sudo virsh net-start default
+
+Expected output:
+Network default started
+
+If it says the network is already active, that's fine.
+3.3 — Enable automatic startup
+Run:
+sudo virsh net-autostart default
+Expected output:
+Network default marked as autostarted
+
+3.4 — Verify networking
+Run:
+sudo virsh net-list --all
+
+Expected result:
+ Name      State    Autostart   Persistent
+--------------------------------------------
+ default   active   yes         yes
+ 
+ 3.5 — Check the virtual network details
+Run:
+sudo virsh net-info default
+
+=====================================================================================================================================================
+
+Step 4: Download Ubuntu Server ISO
+We'll install Ubuntu Server inside your first virtual machine. Your existing Ubuntu Desktop will remain unchanged.
+
+Given your computer has 7.6 GB RAM, we'll create a lightweight server VM with:
+- RAM: 2 GB
+- CPUs: 2
+- Disk: 25 GB
+- Network: Default NAT
+We'll use Ubuntu Server 24.04.5 LTS. It is a good stable choice for our DevOps lab.
+
+4.2 — Download using the correct official URL
+Run:
+sudo wget -O /var/lib/libvirt/boot/ubuntu-24.04.5-live-server-amd64.iso https://releases.ubuntu.com/24.04.5/ubuntu-24.04.5-live-server-amd64.iso
+
+This uses Ubuntu's official release server instead of the Indian mirror. The official directory lists this server installation image at approximately 3.8 GB.
+
+You should see download progress similar to:
+ubuntu-24.04.5-live-server-amd64.iso
+100% 
+Wait until it reaches 100%.
+
+4.3 — Verify the downloaded ISO
+Run:
+ls -lh /var/lib/libvirt/boot/
+
+Expected file:
+ubuntu-24.04.5-live-server-amd64.iso
+
+4.4 — Verify file integrity
+Download Ubuntu's official checksum file:
+cd /var/lib/libvirt/boot/
+sudo wget https://releases.ubuntu.com/24.04.5/SHA256SUMS
+Then run:
+grep 'ubuntu-24.04.5-live-server-amd64.iso' SHA256SUMS | sha256sum -c
+Expected output:
+ubuntu-24.04.5-live-server-amd64.iso: OK
+
+This confirms the downloaded ISO matches Ubuntu's published checksum.
+
+=====================================================================================================================================================
+
+Step 5: Create your first virtual machine
+Setting	Value
+VM name	devops-server01
+OS	Ubuntu Server 24.04.5 LTS
+RAM	2 GB
+Virtual CPUs	2
+Disk	25 GB
+Network	Default NAT (virbr0)
+
+Step 6: Configure the KVM storage pool
+We'll use the standard directory:
+/var/lib/libvirt/images
+
+6.1 — Create the storage directory
+Run:
+sudo mkdir -p /var/lib/libvirt/images
+
+6.2 — Define the storage pool
+Run:
+sudo virsh pool-define-as default dir --target /var/lib/libvirt/images
+
+Expected output:
+Pool default defined
+
+6.3 — Build the storage pool
+Run:-
+sudo virsh pool-build default
+
+6.4 — Start the storage pool
+Run:
+sudo virsh pool-start default
+Expected output:
+Pool default started
+
+6.5 — Enable automatic startup
+Run:
+sudo virsh pool-autostart default
+Expected output:
+Pool default marked as autostarted
+
+6.6 — Verify the storage pool
+Run:
+
+sudo virsh pool-list --all
+Expected output:
+ Name      State    Autostart
+--------------------------------
+ default   active   yes
+
+Check its details:
+sudo virsh pool-info default
+
+You should see:
+- State: running
+- Autostart: yes
+- Capacity: approximately 457 GB
+
+=====================================================================================================================================================
+
+Step 7: Create the Ubuntu Server virtual machine
+
+Before creating it, we'll check that a VM with this name doesn't already exist.
+7.1 — Check existing virtual machines
+Run:
+sudo virsh list --all
+If devops-server01 is not listed, continue.
+
+7.2 — Create the virtual machine
+Copy and run this complete command:
+
+sudo virt-install \
+  --name devops-server01 \
+  --memory 2048 \
+  --vcpus 2 \
+  --cpu host-model \
+  --disk path=/var/lib/libvirt/images/devops-server01.qcow2,size=25,format=qcow2,bus=virtio \
+  --network network=default,model=virtio \
+  --location /var/lib/libvirt/boot/ubuntu-24.04.5-live-server-amd64.iso \
+  --os-variant generic \
+  --graphics none \
+  --console pty,target_type=serial \
+  --extra-args "console=ttyS0,115200n8" \
+  --noautoconsole
+  
+  What this command does:
+- Creates a VM named devops-server01.
+- Allocates 2 GB RAM and 2 virtual CPUs.
+- Creates a 25 GB virtual disk.
+- Connects the VM to your default NAT network.
+- Boots the Ubuntu Server installer.
+- Configures a serial console so we can work from the terminal.
+
+7.3 — Check whether the VM was created
+Run:
+sudo virsh list --all
+You should see something similar to:
+ Id   Name             State
+----------------------------------
+ 1    devops-server01  running
+ 
+=====================================================================================================================================================
+
+Step 8: Proxy configuration
+Ubuntu is asking whether your internet connection requires a proxy server.
+
+A proxy is generally used in company networks, universities, or restricted networks to control internet access.
+
+What should you enter?
+
+If you're using a normal home broadband connection, Wi-Fi, or a mobile hotspot:
+1. Leave the Proxy address field completely empty.
+2. Press Tab until <Done> is selected.
+3. Press Enter.
+Do not enter your router IP address here.
+What comes next?
+The installer should proceed to Ubuntu archive mirror configuration.
+
+When that screen appears:
+- Keep the default mirror address.
+- Select <Done>.
+=====================================================================================================================================================
+
+Step 9: Change the Ubuntu mirror
+In the Mirror address field, replace:
+http://in.archive.ubuntu.com/ubuntu/
+with:
+http://archive.ubuntu.com/ubuntu/
+This uses Ubuntu's main archive mirror.
+
+Follow these steps
+1. Select Cancel in the current popup.
+2. Go to the Mirror address field.
+3. Replace the existing address with the new address above.
+4. Press Tab until <Done> is selected.
+5. Press Enter.
+6. Wait for the mirror check.
+If the check succeeds, the installer will proceed to the storage configuration screen.
+
+Important: If the mirror check is still running, give it a little time. Don't repeatedly change the mirror.
+
+=====================================================================================================================================================
+
+Step 10: Configure virtual disk
+Your screen shows:
+
+/dev/vda local disk 25.000G
+
+This is the 25 GB virtual disk we created for devops-server01. It is separate from your host Ubuntu disk (/dev/sda2).
+
+Use these settings:
+Option	What to select
+Use an entire disk	Selected (keep it)
+Disk	/dev/vda local disk 25.000G
+Set up this disk as an LVM group	Selected (keep it)
+Encrypt the LVM group with LUKS	Unselected
+Recovery key	Unselected
+
+Why use LVM?
+
+LVM (Logical Volume Manager) helps you manage and resize storage volumes. It is useful to learn for Linux and DevOps administration.
+
+For now, leave encryption disabled to keep the lab installation simple.
+Step 10.1 — Continue
+1. Confirm /dev/vda local disk 25.000G is selected.
+2. Keep LVM enabled.
+3. Leave encryption unchecked.
+4. Select <Done>.
+5. Press Enter.
+Step 10.2 — Confirm storage changes
+The next screen should display a summary of the proposed disk layout and ask you to confirm writing changes to disk.
+
+Check that the changes apply only to /dev/vda (the 25 GB virtual disk).
+
+If correct, select Continue or Confirm.
+
+Important: Never select your host computer's /dev/sda disk in this installer.
+
+No, don't select Custom storage layout at this stage.
+
+Keep the current selection:
+- Use an entire disk — Selected.
+- Disk: /dev/vda local disk 25.000G
+- Set up this disk as an LVM group — Selected.
+- Encrypt the LVM group with LUKS — Unselected.
+- Custom storage layout — Not selected.
+Why? Guided storage automatically creates the required Linux partitions and LVM volumes. Custom storage is useful when you want to manually practise partitioning, creating filesystems, and configuring mount points. We'll practise those later in your DevOps lab.
+
+For now, select Done and continue.
+
+This is the final storage confirmation screen.
+
+Yes, you can select Continue, provided the previous screen showed only:
+/dev/vda local disk 25.000G
+/dev/vda is your VM's virtual disk. It is separate from your physical Ubuntu desktop disk.
+
+What to do now
+1. Select Continue.
+2. Press Enter.
+3. Ubuntu Server installation will begin.
+The warning about data loss applies to the selected virtual disk. It will format the VM's 25 GB disk, not your host computer's disk.
+Next: Profile setup
+After installation starts, you'll reach the Profile configuration screen.
+
+It will ask for:
+- Your name
+- Your server's name
+- Username
+- Password
+- Confirm password
+
+For our lab, use:
+Field	Example
+Your name	DevOps Admin
+Server name	devops-server01
+Username	devops
+Password	Devops2026!
+
+=====================================================================================================================================================
+
+Step 11: Configure SSH
+
+On your screen, make these selections:
+11.1 — Install OpenSSH Server
+Select:
+[X] Install OpenSSH server
+
+Why?
+
+OpenSSH allows secure remote terminal access. We'll use it for:
+- Remote Linux administration.
+- Ansible automation.
+- Jenkins server management.
+- Docker and Kubernetes administration.
+- Practising SSH key authentication.
+
+11.2 — Password authentication
+Keep this selected:
+[X] Allow password authentication over SSH
+
+We'll initially connect using your Ubuntu Server username and password. Later, we'll practise SSH key-based authentication.
+
+11.3 — Import SSH key
+For now, leave this empty:
+[ Import SSH key ]
+We'll configure SSH keys manually after installation.
+
+11.4 — Continue
+
+Your final selections should be:
+Option	Selection
+Install OpenSSH server	Checked
+Password authentication	Checked
+Import SSH key	Leave empty
+
+Step 12: Featured Server Snaps
+Leave all options unchecked:
+What to do now
+1. Make sure every checkbox is empty.
+2. Select Done.
+3. Press Enter.
+Ubuntu will continue installing the operating system.
+What happens next?
+You should see installation progress, including tasks such as:
+- Installing the base system.
+- Installing packages.
+- Configuring SSH.
+- Installing the bootloader.
+Wait until installation completes.
+
+Important: When you see Install complete or a message asking you to reboot, share that screen with me before proceeding.
+
+=====================================================================================================================================================
+
+Step 13: Reboot Ubuntu Server
+13.1 — Reboot
+1. Select Reboot Now.
+2. Press Enter.
+3. Wait for the VM to restart.
+You may see a message asking you to remove the installation medium.
+
+If it says something like:
+Please remove the installation medium, then press ENTER
+
+Simply press Enter. With a virt-install installation, the virtual CD-ROM may be detached automatically.
+
+13.2 — Return to your Ubuntu Desktop terminal
+After reboot, open another terminal on your host Ubuntu Desktop.
+
+Run:
+sudo virsh list --all
+Expected output:
+ Id   Name             State
+----------------------------------
+ 1    devops-server01  running
+ =====================================================================================================================================================
+15.1— Find your VM's IP address
+Run:
+sudo virsh domifaddr devops-server01
+
+ Name       MAC address          Protocol   Address
+------------------------------------------------------------
+ vnet1      52:54:00:xx:xx:xx    ipv4       192.168.122.100/24
+ 
+ 15.2 — If no IP address appears
+Open the VM console again:
+
+sudo virsh console devops-server01
+
+ Log in and run:
+ ip -br addr
+ 
+ Look for an address beginning with 192.168.122. on an interface such as ens3.
+ 
+ 15.3 — Connect using SSH
+Once you know the IP address, return to your Ubuntu Desktop terminal and run:
+ssh devops@192.168.122.100
+
+Replace 192.168.122.100 with your actual VM IP address and devops with the username you created during installation.
+
+When prompted to continue connecting, type:
+yes
+
+Then enter your VM password.
+
+Successful connection looks similar to:
+
+devops@devops-server01:~$
+
+=====================================================================================================================================================
+Step 17: Verify the server operating system
+
+After connecting, run these commands one at a time:
+
+Check Ubuntu version:
+lsb_release -a
+
+Check hostname:
+hostname
+
+ Check IP address:
+ hostname -I
+=====================================================================================================================================================
+
+Your daily commands – Quick reference
+You can save this for everyday use.
+
+On your HOST Ubuntu Desktop terminal:
+Task	Command
+
+Check VM status   	sudo virsh list --all
+Start VM	      sudo virsh start devops-server01
+Check VM IP     	sudo virsh domifaddr devops-server01
+Connect to VM   	ssh devops@192.168.122.149
+Disconnect SSH	       exit
+Shut down VM	        sudo virsh shutdown devops-server01
+Force stop VM (only if necessary)	sudo virsh destroy devops-server01
+
+=====================================================================================================================================================
+
+One important recommendation
+For your DevOps learning journey, I recommend this approach:
+
+Keep your VM permanently installed.
+
+Don't delete or recreate it every day.
+
+Your regular routine should be:
+
+       START YOUR COMPUTER
+               |
+               v
+       OPEN UBUNTU TERMINAL
+               |
+               v
+       CHECK VM STATUS
+               |
+               v
+       START VM (IF STOPPED)
+               |
+               v
+       CONNECT USING SSH
+               |
+               v
+       PRACTISE DEVOPS TASKS
+               |
+               v
+       EXIT SSH SESSION
+               |
+               v
+       SHUT DOWN VM
+               |
+               v
+       CLOSE TERMINAL
+               |
+               v
+          FINISHED!
+          
+
+=====================================================================================================================================================
+
+
+Quick reference: Commands to remember
+Task	Command
+
+List VMs	  sudo virsh list --all
+Shut down VM      sudo virsh shutdown VM_NAME
+Find VM disk	  sudo virsh domblklist VM_NAME
+Delete VM configuration   sudo virsh undefine VM_NAME
+Delete virtual disk	  sudo rm /path/to/disk.qcow2
+
+=====================================================================================================================================================
+
+
+    virsh net-define "$DEFAULT_NET_XML"
+fi
+
+virsh net-autostart "$NETWORK_NAME"
+if ! virsh net-info "$NETWORK_NAME" | grep -q 'Active:.*yes'; then
+    virsh net-start "$NETWORK_NAME"
+fi
+
+# ---------- Step 5: Configure image directory/storage pool ----------
+log "Preparing VM image directory..."
+install -d -m 0711 "$IMAGE_DIR"
+
+if ! virsh pool-info "$POOL_NAME" >/dev/null 2>&1; then
+    virsh pool-define-as "$POOL_NAME" dir --target "$POOL_PATH"
+fi
+
+virsh pool-autostart "$POOL_NAME" || true
+if ! virsh pool-info "$POOL_NAME" | grep -q 'State:.*running'; then
+    virsh pool-start "$POOL_NAME"
+fi
+
+# ---------- Step 6: Download and verify Ubuntu Server ISO ----------
+log "Preparing ISO directory..."
+install -d -m 0755 "$ISO_DIR"
+
+if [[ ! -s "$ISO_PATH" ]]; then
+    log "Downloading Ubuntu Server ${UBUNTU_VERSION} ISO..."
+    wget -O "$ISO_PATH.part" "${RELEASE_URL}/${ISO_NAME}"
+    mv "$ISO_PATH.part" "$ISO_PATH"
+else
+    log "ISO already exists; will verify it."
+fi
+
+log "Downloading official SHA256SUMS..."
+wget -q -O "${ISO_DIR}/SHA256SUMS" "${RELEASE_URL}/SHA256SUMS"
+
+(
+    cd "$ISO_DIR"
+    grep -F " ${ISO_NAME}" SHA256SUMS | sha256sum -c -
+) || die "ISO checksum verification failed. Do not use this ISO."
+
+# ---------- Step 7: Create the VM ----------
+log "Creating VM '${VM_NAME}'..."
+virt-install \
+    --connect qemu:///system \
+    --name "$VM_NAME" \
+    --memory "$VM_RAM_MB" \
+    --vcpus "$VM_VCPUS" \
+    --cpu host-model \
+    --disk "path=${DISK_PATH},size=${VM_DISK_GB},format=qcow2,bus=virtio" \
+    --network "network=${NETWORK_NAME},model=virtio" \
+    --location "$ISO_PATH" \
+    --os-variant generic \
+    --graphics none \
+    --console pty,target_type=serial \
+    --extra-args "console=ttyS0,115200n8" \
+    --noautoconsole
+
+log "VM creation command completed."
+
+# ---------- Step 8: Show next steps ----------
+cat <<EOF
+
+============================================================
+HOST KVM SETUP COMPLETE; UBUNTU SERVER INSTALLER IS RUNNING
+============================================================
+
+VM name:       ${VM_NAME}
+RAM:           ${VM_RAM_MB} MB
+vCPUs:         ${VM_VCPUS}
+Disk:          ${DISK_PATH} (${VM_DISK_GB} GB)
+Network:       ${NETWORK_NAME} (libvirt NAT)
+ISO:           ${ISO_PATH}
+
+NEXT STEPS:
+1. Open the VM serial installer:
+     sudo virsh console ${VM_NAME}
+
+2. Complete the Ubuntu Server installer:
+   - Choose language and keyboard.
+   - Leave proxy blank on a normal home network.
+   - Keep the default Ubuntu archive mirror unless it fails.
+   - Use the entire VM disk (/dev/vda); verify it is the VM disk.
+   - Create your own hostname and username/password.
+   - Select "Install OpenSSH server".
+   - Leave optional featured snaps unselected unless needed.
+   - Complete installation and reboot.
+
+3. To leave the serial console:
+     Ctrl + ]
+
+4. Check VM status:
+     sudo virsh list --all
+
+5. Find the VM IP:
+     sudo virsh domifaddr ${VM_NAME}
+
+6. Connect (replace VM_IP with the address shown):
+     ssh YOUR_USERNAME@VM_IP
+
+DAILY MANAGEMENT:
+  sudo virsh start ${VM_NAME}
+  sudo virsh shutdown ${VM_NAME}
+  sudo virsh list --all
+
+NOTE:
+- If you were added to libvirt/kvm groups, log out and back in.
+- This script does not set a VM password or automate the guest OS installer.
+- On a host with around 7.6 GB RAM, avoid running several 2 GB VMs simultaneously.
+- The script will not overwrite an existing VM or disk.
+============================================================
+EOF 
+
+
+
+
+==================================================================================================================================================================================================
+
+Here is the complete technology stack we have configure:-
+------------------------------------------------------------------------------
+Layer	         Technology	                Function
+------------------------------------------------------------------------------                                                                            
+Host OS	         Ubuntu Desktop	                Physical operating system
+Virtualization	 KVM	                        Hardware virtualization
+VM Execution	 QEMU	                        Runs virtual machines
+Management	 Libvirt	                Manages virtual machines
+CLI Management   Virsh	                        Terminal-based VM management
+GUI Management	 Virt-Manager	                Graphical VM management
+VM Creation	 Virt-Install	                Creates VMs through commands
+Networking	 Libvirt NAT	                Provides network connectivity
+Guest OS	 Ubuntu Server 24.04.5 LTS	Operating system inside VM
+Remote Access	 SSH	                        Connects to VMs remotely
+-----------------------------------------------------------------------------------
+======================================================================================================================================================================================
+CREATE SNAPSHOT OF "devops-server01"   (VM)
+-------------------------------------------------
+sudo virsh snapshot-create-as \
+devops-server01 \
+baseline-snapshot \
+--description "Initial Ubuntu Server configuration"
+
+CHECK THE CREATION OF SNAPSHOT
+-------------------------------------
+sudo virsh snapshot-list devops-server01
+
+RESTORE THE SNAPSHOT
+------------------------
+sudo virsh snapshot-revert \
+devops-server01 \
+baseline-snapshot
+
+========================================================================================================================================================================================
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
