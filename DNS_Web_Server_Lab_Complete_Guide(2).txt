@@ -1,0 +1,976 @@
+==========================================================================
+DNS SERVER + WEB SERVER LAB
+Complete Setup Guide: From Scratch to Final Browser Test
+==========================================================================
+
+
+PURPOSE
+-------
+
+This guide builds a small private lab using three machines:
+
+  1. Ubuntu Desktop host = Client machine
+  2. Ubuntu Server VM    = DNS server using BIND9
+  3. Ubuntu Server VM    = Web server using Nginx
+
+When the user enters http://www.lab.test in Firefox on the Ubuntu
+Desktop, the desktop asks the DNS VM for the IP address of www.lab.test.
+The DNS VM answers 192.168.122.151. The desktop then connects to the Web
+VM, and Nginx returns the webpage.
+
+
+IMPORTANT SAFETY NOTES
+----------------------
+
+  - These steps are for a private practice lab, not production.
+  - Keep the existing SSO VM (devops-server01) separate and do not
+    delete it.
+  - Use the reserved lab domain lab.test. Do not use the company's
+    public domain.
+  - Run each command on the machine named in the heading.
+  - Commands beginning with sudo ask for administrator permission.
+  - If a command fails, stop at that step and investigate before
+    continuing.
+  - Do not enable a firewall blindly. First check whether UFW is active.
+  - The IP addresses below match this lab's libvirt default network.
+
+
+LAB NETWORK PLAN
+----------------
+
+  Ubuntu Desktop host : existing host machine
+  Virtual network     : 192.168.122.0/24
+  Virtual gateway     : 192.168.122.1
+
+  DNS VM name         : dns-server01
+  DNS VM username     : dnsadmin
+  DNS VM IP           : 192.168.122.150
+  DNS VM MAC          : 52:54:00:f1:0c:a7
+
+  Web VM name         : web-server01
+  Web VM username     : webadmin
+  Web VM IP           : 192.168.122.151
+  Web VM MAC          : 52:54:00:86:ad:50
+
+  DNS zone            : lab.test
+  Website name        : www.lab.test
+  Website URL         : http://www.lab.test
+  DNS record          : www.lab.test -> 192.168.122.151
+
+  Existing SSO VM     : devops-server01
+  IMPORTANT: Preserve this VM. It is not part of this lab.
+
+
+==========================================================================
+SECTION 1 - CHECK THE UBUNTU DESKTOP HOST
+==========================================================================
+
+Run on Ubuntu Desktop (prompt similar to pbattina@test-pc).
+
+1. Check host OS:
+
+     lsb_release -a
+
+2. Check libvirt networks:
+
+     sudo virsh net-list --all
+
+   The default network should be active. Its bridge is normally virbr0.
+
+3. Check the default network configuration:
+
+     sudo virsh net-dumpxml default
+
+   Look for:
+     bridge name='virbr0'
+     IP address 192.168.122.1
+     subnet 192.168.122.0/24
+
+4. Check that the VMs exist:
+
+     sudo virsh list --all
+
+5. Start the DNS and Web VMs if they are shut off:
+
+     sudo virsh start dns-server01
+     sudo virsh start web-server01
+
+   Do not start or alter devops-server01 unless you specifically need it.
+
+6. Find the VM IP addresses:
+
+     sudo virsh domifaddr dns-server01
+     sudo virsh domifaddr web-server01
+
+   Expected addresses:
+     dns-server01 = 192.168.122.150
+     web-server01 = 192.168.122.151
+
+   If the addresses differ, do not continue using the old addresses.
+   First correct the DHCP reservations or update every later
+   configuration to use the actual addresses.
+
+
+==========================================================================
+SECTION 2 - MAKE VM IP ADDRESSES STABLE (HOST)
+==========================================================================
+
+The libvirt default network normally gives addresses using DHCP. A DHCP
+reservation ties a VM's MAC address to a predictable IP address. This is
+usually easier to manage than manually configuring a static IP inside
+each VM.
+
+Check the existing reservations:
+
+     sudo virsh net-dumpxml default
+
+If the reservations are not already present, add them on the host:
+
+DNS VM:
+
+     sudo virsh net-update default add ip-dhcp-host \
+       "<host mac='52:54:00:f1:0c:a7' name='dns-server01' ip='192.168.122.150'/>" \
+       --live --config
+
+Web VM:
+
+     sudo virsh net-update default add ip-dhcp-host \
+       "<host mac='52:54:00:86:ad:50' name='web-server01' ip='192.168.122.151'/>" \
+       --live --config
+
+Do not add a duplicate reservation if it already exists.
+
+After adding reservations, restart the VMs or renew their DHCP leases.
+A simple method is:
+
+     sudo virsh reboot dns-server01
+     sudo virsh reboot web-server01
+
+Then verify:
+
+     sudo virsh domifaddr dns-server01
+     sudo virsh domifaddr web-server01
+
+If a VM does not pick up its reserved address, log in to that VM and
+use:
+
+     sudo dhclient -v
+
+If dhclient is not installed or the interface uses
+systemd-networkd/Netplan, inspect the VM's network configuration rather
+than installing or changing random network services.
+
+
+==========================================================================
+SECTION 3 - DNS SERVER SETUP (RUN INSIDE dns-server01)
+==========================================================================
+
+Connect from the host:
+
+     ssh dnsadmin@192.168.122.150
+
+Or use the VM console.
+
+1. Confirm machine and address:
+
+     hostname
+     ip -br addr
+     ip route
+
+   The VM should have 192.168.122.150/24 on its network interface.
+
+2. Update package information:
+
+     sudo apt update
+
+3. Install BIND9 and DNS test utilities:
+
+     sudo apt install bind9 bind9-utils dnsutils -y
+
+   BIND9 is DNS server software. It stores DNS records and answers DNS
+   queries. dnsutils provides tools such as dig and nslookup.
+
+4. Check which systemd service unit is installed:
+
+     systemctl list-unit-files | grep -E 'bind9|named'
+
+   On Ubuntu, the canonical service is commonly named.service. The
+   bind9.service name may be an alias, so systemctl can refuse to enable
+   an alias.
+
+   Check:
+
+     systemctl status named
+
+   If named.service exists, enable and start it:
+
+     sudo systemctl enable --now named
+
+   Then:
+
+     sudo systemctl status named
+
+   The status should show active (running).
+
+   If named.service is not found, inspect the output of:
+
+     systemctl list-unit-files | grep -E 'bind9|named'
+     dpkg -l | grep bind9
+
+   Do not repeatedly try to enable bind9.service if systemd reports it
+   is an alias. Use the actual canonical unit shown by the system.
+
+5. Create the DNS zone declaration.
+
+   Open:
+
+     sudo nano /etc/bind/named.conf.local
+
+   Add these lines at the end:
+
+     zone "lab.test" {
+         type master;
+         file "/etc/bind/db.lab.test";
+         allow-query { localhost; 192.168.122.0/24; };
+     };
+
+   Save in nano: Ctrl+O, press Enter, then Ctrl+X.
+
+   Explanation:
+     - zone "lab.test" declares that this DNS server is responsible for
+       lab.test.
+     - type master means this server holds the primary copy of the zone
+       data.
+     - file identifies the file containing DNS records.
+     - allow-query permits queries from localhost and the private lab
+       subnet.
+
+6. Create the DNS zone file:
+
+     sudo nano /etc/bind/db.lab.test
+
+   Enter:
+
+     $TTL 86400
+
+     @   IN  SOA  ns1.lab.test. admin.lab.test. (
+                  2026121001
+                  3600
+                  1800
+                  604800
+                  86400 )
+
+     @   IN  NS   ns1.lab.test.
+     ns1 IN  A    192.168.122.150
+     www IN  A    192.168.122.151
+     web IN  A    192.168.122.151
+
+   Save: Ctrl+O, Enter, Ctrl+X.
+
+   Explanation of the records:
+     - SOA = Start of Authority; identifies zone administration and
+       timing values.
+     - NS = Name Server; identifies the DNS server for this zone.
+     - A = Address record; maps a name to an IPv4 address.
+     - ns1.lab.test points to the DNS VM.
+     - www.lab.test and web.lab.test point to the Web VM.
+     - The serial number identifies the zone version. Increase it when
+       editing the zone later, for example from 2026121001 to
+       2026121002.
+
+7. Validate the configuration:
+
+     sudo named-checkconf
+
+   No output normally means the main configuration has no syntax errors.
+
+   Validate the zone:
+
+     sudo named-checkzone lab.test /etc/bind/db.lab.test
+
+   Expected ending: OK
+
+   If validation reports an error, correct the indicated line before
+   restarting BIND.
+
+8. Restart and check BIND:
+
+     sudo systemctl restart named
+     sudo systemctl status named
+
+   Use the canonical service name confirmed earlier. If your system
+   reports a different canonical unit, use that actual unit.
+
+9. Test DNS locally on the DNS VM:
+
+     dig @127.0.0.1 www.lab.test +short
+
+   Expected: 192.168.122.151
+
+   Test using the DNS VM's own lab IP:
+
+     dig @192.168.122.150 www.lab.test +short
+
+   Expected: 192.168.122.151
+
+   If the localhost test works but the lab-IP test fails, check the BIND
+   listening configuration, firewall, and service logs.
+
+10. Check listening sockets:
+
+     sudo ss -luntp | grep ':53'
+
+   DNS normally uses UDP port 53 and can also use TCP port 53.
+
+11. Check firewall status:
+
+     sudo ufw status
+
+   If UFW is active, allow DNS from the private lab subnet only:
+
+     sudo ufw allow from 192.168.122.0/24 to any port 53 proto udp
+     sudo ufw allow from 192.168.122.0/24 to any port 53 proto tcp
+
+   If UFW is inactive, no UFW rule is needed. Do not enable UFW as part
+   of this guide without first planning the required SSH and other
+   access rules.
+
+
+==========================================================================
+SECTION 4 - WEB SERVER SETUP (RUN INSIDE web-server01)
+==========================================================================
+
+Connect from the host:
+
+     ssh webadmin@192.168.122.151
+
+Or use the VM console.
+
+1. Confirm machine and address:
+
+     hostname
+     ip -br addr
+     ip route
+
+   The VM should have 192.168.122.151/24.
+
+2. Update package information:
+
+     sudo apt update
+
+3. Install Nginx:
+
+     sudo apt install nginx -y
+
+   Nginx is web server software. It accepts HTTP requests and sends
+   website content back to clients.
+
+4. Enable and start Nginx:
+
+     sudo systemctl enable --now nginx
+
+5. Check service:
+
+     sudo systemctl status nginx
+
+   Expected: active (running)
+
+6. Create a simple test webpage:
+
+     sudo nano /var/www/html/index.html
+
+   Replace the file content with:
+
+     <!DOCTYPE html>
+     <html>
+     <head>
+       <title>DevOps Lab Web Server</title>
+     </head>
+     <body>
+       <h1>Congratulations!</h1>
+       <h2>Your Web Server is Working Successfully</h2>
+       <p>Web Server: web-server01</p>
+       <p>Operating System: Ubuntu Server 24.04</p>
+       <p>Web Server Software: Nginx</p>
+       <p>Website Domain: www.lab.test</p>
+       <p>Web Server IP: 192.168.122.151</p>
+     </body>
+     </html>
+
+   Save: Ctrl+O, Enter, Ctrl+X.
+
+7. Test Nginx from inside the Web VM:
+
+     curl http://localhost
+     curl -I http://localhost
+
+   The second command should show an HTTP response such as:
+
+     HTTP/1.1 200 OK
+     Server: nginx
+
+8. Check firewall:
+
+     sudo ufw status
+
+   If UFW is active, permit HTTP from the lab subnet:
+
+     sudo ufw allow from 192.168.122.0/24 to any port 80 proto tcp
+
+   Do not enable UFW blindly.
+
+
+==========================================================================
+SECTION 5 - TEST DNS AND WEB FROM THE HOST
+==========================================================================
+
+Run these commands on Ubuntu Desktop (pbattina@test-pc).
+
+1. Install DNS utilities if needed:
+
+     sudo apt update
+     sudo apt install dnsutils -y
+
+2. Check that the DNS server answers:
+
+     dig @192.168.122.150 www.lab.test +short
+
+   Expected: 192.168.122.151
+
+   This direct query bypasses the host's normal DNS selection and asks
+   the specified DNS server directly.
+
+3. Check the Web VM by IP:
+
+     curl -I http://192.168.122.151
+
+   Expected:
+     HTTP/1.1 200 OK
+     Server: nginx
+
+   If this fails, fix Web VM reachability, Nginx, or its firewall before
+   troubleshooting the domain name.
+
+
+==========================================================================
+SECTION 6 - CONFIGURE THE UBUNTU DESKTOP CLIENT DNS
+==========================================================================
+
+This step tells Ubuntu Desktop to send queries for lab.test to the DNS
+VM. It does not replace the DNS server used for ordinary internet
+domains.
+
+1. Confirm the libvirt bridge exists:
+
+     ip -br addr
+
+   Look for virbr0. In this lab, virbr0 is the host-side interface for
+   the libvirt virtual network.
+
+2. Set DNS server for virbr0:
+
+     sudo resolvectl dns virbr0 192.168.122.150
+
+3. Set a route-only DNS domain:
+
+     sudo resolvectl domain virbr0 '~lab.test'
+
+   The tilde means queries for this domain should be routed through the
+   DNS server configured on this link. It is not a normal search suffix.
+
+4. Verify:
+
+     resolvectl status virbr0
+
+   Look for:
+     DNS Servers: 192.168.122.150
+     DNS Domain: ~lab.test
+
+   If it shows Current Scopes: none, the DNS settings may not have been
+   applied or the link is not being used for DNS. Check the command
+   output and interface name.
+
+5. Test using the system resolver:
+
+     resolvectl query www.lab.test
+
+   Expected address: 192.168.122.151
+
+   Also test:
+
+     getent hosts www.lab.test
+
+   Expected: 192.168.122.151 www.lab.test
+
+6. Test the website by domain:
+
+     curl http://www.lab.test
+
+7. Check HTTP response:
+
+     curl -I http://www.lab.test
+
+   Expected:
+     HTTP/1.1 200 OK
+     Server: nginx
+
+8. Open Firefox on Ubuntu Desktop and enter:
+
+     http://www.lab.test
+
+   The Nginx test page should appear.
+
+IMPORTANT: The resolvectl commands above are runtime settings and may
+not survive a host reboot or network reconnection. Reapply them when
+needed. Persistent NetworkManager configuration can be set up separately
+after the lab works.
+
+If Firefox does not resolve the domain while resolvectl query works,
+check Firefox DNS-over-HTTPS settings. For this private lab, Firefox
+should use the operating system resolver for lab.test.
+
+
+==========================================================================
+SECTION 7 - TESTING COMMANDS AND EXPECTED RESULTS
+==========================================================================
+
+Run on Ubuntu Desktop unless another machine is specified.
+
+A. Check DNS server directly:
+     dig @192.168.122.150 www.lab.test +short
+   Expected: 192.168.122.151
+
+B. Check system DNS resolution:
+     resolvectl query www.lab.test
+   Expected: www.lab.test resolves to 192.168.122.151
+
+C. Check name service lookup:
+     getent hosts www.lab.test
+   Expected: 192.168.122.151 www.lab.test
+
+D. Check website by IP:
+     curl -I http://192.168.122.151
+   Expected: HTTP/1.1 200 OK
+
+E. Check website by domain:
+     curl -I http://www.lab.test
+   Expected: HTTP/1.1 200 OK
+
+F. Browser test:
+     http://www.lab.test
+   Expected: The custom Nginx test page appears.
+
+
+==========================================================================
+SECTION 8 - TROUBLESHOOTING
+==========================================================================
+
+PROBLEM 1: dig @192.168.122.150 www.lab.test +short returns nothing or
+times out.
+
+  On DNS VM:
+
+     sudo systemctl status named
+     sudo named-checkconf
+     sudo named-checkzone lab.test /etc/bind/db.lab.test
+     sudo ss -luntp | grep ':53'
+     sudo ufw status
+     sudo journalctl -u named --no-pager -n 50
+
+  Confirm the DNS VM really has 192.168.122.150:
+
+     ip -br addr
+
+PROBLEM 2: Direct dig works, but resolvectl query fails.
+
+  On Ubuntu Desktop:
+
+     resolvectl status virbr0
+     sudo resolvectl dns virbr0 192.168.122.150
+     sudo resolvectl domain virbr0 '~lab.test'
+     resolvectl query www.lab.test
+
+  Make sure virbr0 exists:
+
+     ip -br addr
+
+PROBLEM 3: Domain resolves, but curl cannot connect.
+
+  On Web VM:
+
+     sudo systemctl status nginx
+     sudo ss -lntp | grep ':80'
+     sudo ufw status
+     curl -I http://localhost
+
+  On Ubuntu Desktop:
+
+     curl -I http://192.168.122.151
+
+PROBLEM 4: Website opens by IP but not by domain.
+
+  This usually indicates a DNS/client resolver problem. Compare:
+
+     dig @192.168.122.150 www.lab.test +short
+     resolvectl query www.lab.test
+     getent hosts www.lab.test
+
+PROBLEM 5: Firefox does not open the domain, but curl works.
+
+  Check that the address is exactly: http://www.lab.test
+
+  For this private lab, check Firefox Settings > Privacy & Security >
+  DNS over HTTPS. A browser's separate DNS-over-HTTPS resolver may not
+  know your private lab.test records. Use the operating system DNS
+  resolver for this lab.
+
+PROBLEM 6: Ping fails.
+
+  Ping uses ICMP. A firewall may block ICMP even when DNS and HTTP work.
+  Use dig for DNS and curl for HTTP. Ping failure alone does not prove
+  that the server is down.
+
+
+==========================================================================
+SECTION 9 - USEFUL FILES AND COMMANDS
+==========================================================================
+
+DNS VM files:
+     /etc/bind/named.conf
+     /etc/bind/named.conf.local
+     /etc/bind/named.conf.options
+     /etc/bind/db.lab.test
+
+Web VM files:
+     /var/www/html/index.html
+     /etc/nginx/
+     /var/log/nginx/access.log
+     /var/log/nginx/error.log
+
+DNS service status:
+     sudo systemctl status named
+
+DNS configuration validation:
+     sudo named-checkconf
+     sudo named-checkzone lab.test /etc/bind/db.lab.test
+
+DNS lookup:
+     dig @192.168.122.150 www.lab.test +short
+
+Web service status:
+     sudo systemctl status nginx
+
+Web response:
+     curl -I http://www.lab.test
+
+Client DNS status:
+     resolvectl status
+
+Client interface addresses:
+     ip -br addr
+
+VM list (run on host):
+     sudo virsh list --all
+
+VM IP (run on host):
+     sudo virsh domifaddr dns-server01
+     sudo virsh domifaddr web-server01
+
+
+==========================================================================
+SECTION 10 - STOPPING, STARTING, AND CLEANUP
+==========================================================================
+
+To shut down a VM safely from inside that VM:
+
+     sudo poweroff
+
+To shut down a VM from the host:
+
+     sudo virsh shutdown dns-server01
+     sudo virsh shutdown web-server01
+
+Check state on host:
+
+     sudo virsh list --all
+
+To start them again from host:
+
+     sudo virsh start dns-server01
+     sudo virsh start web-server01
+
+Do not use virsh destroy for normal shutdown. It is similar to pulling
+the power and can cause data loss.
+
+To undo the temporary DNS settings on the Ubuntu Desktop:
+
+     sudo resolvectl revert virbr0
+
+This removes the runtime DNS/domain settings applied to virbr0. It does
+not delete the BIND zone or change the VM configuration.
+
+Do not delete VMs, virtual disks, or the libvirt network as part of
+routine cleanup. In particular, preserve devops-server01 because it
+contains the separate SSO practice environment.
+
+
+==========================================================================
+SECTION 11 - FINAL VERIFICATION CHECKLIST
+==========================================================================
+
+  [ ] DNS VM is running.
+  [ ] DNS VM IP is 192.168.122.150.
+  [ ] BIND/named service is active.
+  [ ] named-checkconf completes without errors.
+  [ ] named-checkzone reports OK.
+  [ ] DNS VM returns 192.168.122.151 for www.lab.test.
+  [ ] Web VM is running.
+  [ ] Web VM IP is 192.168.122.151.
+  [ ] Nginx service is active.
+  [ ] curl http://localhost works on Web VM.
+  [ ] Host can reach http://192.168.122.151.
+  [ ] Host routes lab.test DNS queries to 192.168.122.150.
+  [ ] resolvectl query www.lab.test returns 192.168.122.151.
+  [ ] curl http://www.lab.test works from host.
+  [ ] Firefox opens http://www.lab.test.
+
+If all boxes are checked, the lab is working end to end.
+
+
+==========================================================================
+SECTION 12 - EXPLANATION: WHAT, WHY, AND PURPOSE
+==========================================================================
+
+1. WHAT IS A CLIENT?
+
+   A client is a device or application that requests a service. In this
+   lab, Ubuntu Desktop and Firefox are the client. The client wants to
+   view a website.
+
+2. WHAT IS A SERVER?
+
+   A server is a computer or program that provides a service to clients.
+   The DNS VM provides name-resolution service. The Web VM provides
+   website content.
+
+3. WHAT IS DNS?
+
+   DNS means Domain Name System. People use names such as www.lab.test,
+   while network connections need an IP address such as 192.168.122.151.
+
+   DNS translates a name into an IP address. It is like a contacts list:
+   instead of remembering a number, the user uses a name.
+
+   Without DNS, you can still open the website by entering:
+     http://192.168.122.151
+
+   With DNS configured, you can enter:
+     http://www.lab.test
+
+4. WHAT IS BIND9?
+
+   BIND9 is DNS server software. In this lab, it stores the lab.test
+   zone and answers questions about names in that zone.
+
+   When the client asks, "What is the IP address of www.lab.test?",
+   BIND9 responds with 192.168.122.151.
+
+5. WHAT IS A DNS ZONE?
+
+   A zone is the part of the DNS namespace for which a DNS server stores
+   authoritative records. Here, the zone is lab.test.
+
+   The zone file /etc/bind/db.lab.test contains the records for this
+   lab.
+
+6. WHAT IS AN A RECORD?
+
+   An A record maps a hostname to an IPv4 address.
+
+   Example:
+     www IN A 192.168.122.151
+
+   This means www.lab.test has the IPv4 address 192.168.122.151.
+
+7. WHAT ARE NS AND SOA RECORDS?
+
+   NS identifies the name server responsible for the zone. SOA
+   identifies key administrative information for the zone, including the
+   primary name server, responsible contact notation, and serial/timing
+   values.
+
+8. WHAT IS DHCP?
+
+   DHCP automatically provides network settings such as IP address,
+   subnet mask, gateway, and sometimes DNS server information.
+
+   In this lab, libvirt's DHCP service gives addresses to VMs. A DHCP
+   reservation associates a VM's MAC address with a predictable IP
+   address. That helps ensure the DNS and Web VMs keep the planned
+   addresses.
+
+9. WHAT IS A MAC ADDRESS?
+
+   A MAC address identifies a network interface at the local network
+   level. The DHCP reservation uses the VM's MAC address to recognize
+   which VM should receive which reserved IP address.
+
+10. WHAT IS AN IP ADDRESS AND SUBNET?
+
+   An IP address identifies a device on an IP network. For example,
+   192.168.122.150 identifies the DNS VM on this private virtual
+   network.
+
+   The /24 suffix means the subnet mask is 255.255.255.0. In this lab,
+   the network is 192.168.122.0/24.
+
+11. WHAT IS virbr0?
+
+   virbr0 is the Linux bridge created by libvirt for its default virtual
+   network. It connects the host to the VMs on that virtual network. The
+   default libvirt network commonly uses NAT so VMs can access external
+   networks through the host.
+
+12. WHAT IS resolvectl?
+
+   resolvectl is a command-line tool for inspecting and configuring the
+   systemd-resolved DNS resolver on Ubuntu.
+
+   The command:
+     sudo resolvectl dns virbr0 192.168.122.150
+   sets the DNS server for that link.
+
+   The command:
+     sudo resolvectl domain virbr0 '~lab.test'
+   routes queries for lab.test through that link's DNS server.
+
+13. WHAT IS NGINX?
+
+   Nginx is web server software. It listens for HTTP requests, reads
+   website files, and sends the content back to the client.
+
+   In this lab, the page is stored at:
+     /var/www/html/index.html
+
+14. WHAT IS HTTP?
+
+   HTTP means Hypertext Transfer Protocol. It is the protocol used by
+   the browser to request and receive web content.
+
+   The URL:
+     http://www.lab.test
+   uses HTTP. The default HTTP port is TCP 80. HTTPS is a separate
+   encrypted protocol that normally uses TCP 443; HTTPS is not
+   configured in this lab.
+
+15. WHAT DOES curl DO?
+
+   curl is a command-line client used to make requests to web servers
+   and other services.
+
+     curl http://www.lab.test
+   requests the page and prints its response body.
+
+     curl -I http://www.lab.test
+   requests only the response headers. HTTP/1.1 200 OK means the server
+   successfully handled the request.
+
+16. WHAT DOES dig DO?
+
+   dig is a DNS troubleshooting tool. It sends DNS questions and
+   displays the response.
+
+     dig @192.168.122.150 www.lab.test +short
+   asks the DNS server at 192.168.122.150 for the address of
+   www.lab.test and prints the short answer.
+
+17. WHAT HAPPENS WHEN THE USER ENTERS THE WEBSITE URL?
+
+   The sequence is:
+
+   Step 1 : The user enters http://www.lab.test in Firefox.
+   Step 2 : The operating system needs the IP address for www.lab.test.
+   Step 3 : The system resolver sees that lab.test queries should use
+            the DNS server 192.168.122.150 through virbr0.
+   Step 4 : The client sends a DNS query to the DNS VM.
+   Step 5 : BIND9 looks up www.lab.test in its zone data.
+   Step 6 : BIND9 returns 192.168.122.151.
+   Step 7 : The browser connects to 192.168.122.151 using HTTP on TCP
+            port 80.
+   Step 8 : Nginx receives the request and reads the website page.
+   Step 9 : Nginx sends the page back to the browser.
+   Step 10: Firefox displays the webpage.
+
+18. WHY USE TWO DIFFERENT VMs?
+
+   Separating DNS and Web services helps practise real infrastructure
+   design. It makes it easier to understand each role, troubleshoot each
+   service, and change one server without mixing its configuration with
+   the other service.
+
+19. WHY USE A DOMAIN NAME INSTEAD OF ONLY AN IP ADDRESS?
+
+   Names are easier for people to remember and can remain the same even
+   if a server's IP address changes. An administrator can update the DNS
+   record instead of asking users to remember a new IP address.
+
+20. WHAT DOES THIS LAB TEACH?
+
+   This lab gives hands-on practice with:
+
+     - Linux server administration
+     - Virtual machines and virtual networking
+     - IP addresses and DHCP reservations
+     - DNS concepts and BIND9
+     - DNS zones and resource records
+     - Web server installation and Nginx
+     - Linux services using systemctl
+     - Firewall checks
+     - Client-side DNS configuration
+     - Testing with dig, resolvectl, curl, and Firefox
+     - Troubleshooting across client, DNS, and web-server layers
+
+21. WHAT THIS LAB DOES NOT DO
+
+     - It does not publish lab.test on the public internet.
+     - It does not configure public DNS hosting.
+     - It does not configure HTTPS certificates.
+     - It does not configure a production-grade DNS architecture or
+       redundancy.
+     - It does not change the company's SSO, LDAP, Keycloak, or
+       Atlassian setup.
+     - It does not make the lab website accessible from outside the
+       private virtual network.
+
+
+==========================================================================
+FINAL SUMMARY
+==========================================================================
+
+DNS answers: "What IP address belongs to www.lab.test?"
+BIND9 provides that DNS answer.
+The answer in this lab is 192.168.122.151.
+Nginx hosts the website on that IP address.
+Ubuntu Desktop is the client that asks DNS and opens the website.
+Firefox displays the page returned by Nginx.
+
+The complete path is:
+
+     Ubuntu Desktop / Firefox
+              |
+              |  DNS query: www.lab.test
+              v
+     DNS VM / BIND9: 192.168.122.150
+              |
+              |  DNS answer: 192.168.122.151
+              v
+     Web VM / Nginx: 192.168.122.151
+              |
+              |  HTTP response: website content
+              v
+     Ubuntu Desktop / Firefox displays the page
+
+
+==========================================================================
+END OF GUIDE
+==========================================================================
